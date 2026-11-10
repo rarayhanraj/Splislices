@@ -1,0 +1,18 @@
+# Set default behavior to automatically normalize line endings
+* text=auto
+
+# Force LF for shell scripts, python scripts, SQL, and jupyter notebooks
+*.sh text eol=lf
+*.py text eol=lf
+*.sql text eol=lf
+*.ipynb text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.opus binary
+*.zip binary
+*.jar binary

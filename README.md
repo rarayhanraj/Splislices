@@ -1,1 +1,32 @@
 # Splislices
+
+Aplikasi Android untuk belajar lagu dengan pemisahan stem multi-track (vokal, drum, bass, gitar, piano, lainnya), sinkronisasi chord, dan lirik interaktif. Pemisahan stem dijalankan secara asinkron pada worker Kaggle GPU gratis, menggunakan Supabase sebagai kotak surat (antrean dan penyimpanan sementara), serta seluruh pemutaran berjalan offline di perangkat Android.
+
+## Komponen
+
+- **`android/`**: Aplikasi Android (Kotlin, Jetpack Compose, Room, WorkManager, Oboe C++ native audio engine).
+- **`pipeline/`**: Modul mandiri Python pemisahan stem audio, analisis chord/tempo/key, dan ekstraksi lirik.
+- **`worker/`**: Pembungkus worker Kaggle untuk memproses antrean job dari Supabase secara berkala.
+- **`supabase/`**: Skrip migrasi skema database (`migrations/`), skema acuan (`schema.sql`), dan pengujian storage.
+- **`testdata/synthetic/`**: Skrip dan data uji sintesis untuk validasi kontrak paket tanpa audio riil berhak cipta.
+
+## Matriks Kompatibilitas Versi
+
+| Versi App | Versi Worker | Schema Version (`schema_version`) | Pipeline Version | Catatan |
+| :--- | :--- | :--- | :--- | :--- |
+| `0.1.0` (Tahap 4) | `0.1.0` | `1` | `0.1.0` | Versi awal pemutar offline |
+| `0.2.0` (Tahap 5) | `0.2.0` | `1` | `0.2.0` | Integrasi Supabase |
+| `1.0.0` (Rilis v1) | `1.0.0` | `1` | `1.0.0` | Fitur P0 lengkap |
+
+## Panduan Setup Singkat
+
+### Prasyarat
+- Git, Python 3.11+, JDK 17 LTS, Android SDK Platform-Tools & NDK.
+- Akun Kaggle (terverifikasi nomor HP) & akun Supabase (Free tier).
+
+### Konfigurasi Lingkungan
+Salin file `.env.example` menjadi `.env` di root proyek:
+```bash
+cp .env.example .env
+```
+Isi nilai-nilai konfigurasi yang diperlukan. Berkas `.env` bersifat lokal dan tidak pernah di-commit ke repositori.
