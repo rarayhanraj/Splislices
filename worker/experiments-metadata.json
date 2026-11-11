@@ -1,0 +1,15 @@
+{
+  "id": "rayhanrajhendra/splislices-experiments",
+  "title": "Splislices Experiments",
+  "code_file": "tahap1_experiments.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "rayhanrajhendra/splislices-testsongs"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

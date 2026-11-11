@@ -14,9 +14,26 @@ Aplikasi Android untuk belajar lagu dengan pemisahan stem multi-track (vokal, dr
 
 | Versi App | Versi Worker | Schema Version (`schema_version`) | Pipeline Version | Catatan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0.1.0` (Tahap 4) | `0.1.0` | `1` | `0.1.0` | Versi awal pemutar offline |
-| `0.2.0` (Tahap 5) | `0.2.0` | `1` | `0.2.0` | Integrasi Supabase |
-| `1.0.0` (Rilis v1) | `1.0.0` | `1` | `1.0.0` | Fitur P0 lengkap |
+| `0.1.0` (Tahap 4) | `1.0.0` | `1.0.0` | `1.0.0` | Versi awal pemutar offline |
+| `0.2.0` (Tahap 5) | `1.0.0` | `1.0.0` | `1.0.0` | Integrasi Supabase |
+| `1.0.0` (Rilis v1) | `1.0.0` | `1.0.0` | `1.0.0` | Fitur P0 lengkap |
+
+## Menjalankan Pipeline & Worker
+
+### Menjalankan Pipeline Mandiri (Lokal / Script)
+```bash
+python -c "from pipeline import process; process('path/to/song.mp3', options={'model': 'default'})"
+```
+
+### Mengunggah Job lewat CLI (Tanpa App)
+```bash
+python tools/upload_job.py path/to/song.mp3 --model default --language auto
+```
+
+### Memvalidasi Paket Lagu
+```bash
+python -c "from pipeline import validate_stempack; print(validate_stempack('path/to/song.stempack.zip').summary())"
+```
 
 ## Panduan Setup Singkat
 

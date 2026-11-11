@@ -1,0 +1,346 @@
+"""
+Production Kaggle Worker Loop for Splislices.
+Refs: PRD Section 8, 9, 15 (Tahap 2).
+Monitors Supabase jobs queue with atomic FIFO claims, reports live heartbeats and stage progress,
+executes the standalone pipeline, handles failures gracefully, and auto-shuts down after 30m idle.
+"""
+
+import datetime
+import json
+import logging
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+
+# Try importing Supabase
+try:
+    from supabase import Client, create_client
+except ImportError:
+    raise ImportError("supabase python client is required. Run 'pip install supabase'.")
+
+# Import standalone pipeline
+from pipeline import process as pipeline_process
+
+load_dotenv()
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] [%(levelname)s] [%(name)s]: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("splislices.worker")
+
+# Worker Timing Constants (PRD Section 8)
+HEARTBEAT_INTERVAL_SEC = 30.0
+POLL_INTERVAL_SEC = 10.0
+IDLE_TIMEOUT_SEC = 30 * 60.0  # 30 minutes
+STALE_JOB_TIMEOUT_SEC = 30 * 60.0  # 30 minutes
+
+
+def get_credentials() -> dict:
+    """
+    Resolve Supabase credentials according to priority:
+    1. Dataset privat /kaggle/input/splislices-config/config.json
+    2. Kaggle Secrets (fallback)
+    3. Local .env or environment variables
+    """
+    # 1. Dataset config
+    dataset_config = Path("/kaggle/input/splislices-config/config.json")
+    if dataset_config.exists():
+        try:
+            with open(dataset_config, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            url = cfg.get("SUPABASE_URL")
+            key = cfg.get("SUPABASE_SERVICE_KEY") or cfg.get("SUPABASE_SERVICE_ROLE_KEY")
+            if url and key:
+                logger.info("Loaded Supabase credentials from /kaggle/input/splislices-config/config.json")
+                return {"url": url, "key": key}
+        except Exception as e:
+            logger.warning(f"Failed reading dataset config: {e}")
+
+    # 2. Kaggle Secrets
+    try:
+        from kaggle_secrets import UserSecretsClient
+        secrets = UserSecretsClient()
+        url = secrets.get_secret("SUPABASE_URL")
+        key = secrets.get_secret("SUPABASE_SERVICE_KEY")
+        if url and key:
+            logger.info("Loaded Supabase credentials from Kaggle Secrets.")
+            return {"url": url, "key": key}
+    except Exception:
+        pass
+
+    # 3. Environment or .env
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY")
+    if url and key:
+        logger.info("Loaded Supabase credentials from environment/.env")
+        return {"url": url, "key": key}
+
+    raise ValueError("No Supabase credentials found! Checked dataset, Secrets, and environment.")
+
+
+class SplislicesWorker:
+    def __init__(self):
+        creds = get_credentials()
+        self.client: Client = create_client(creds["url"], creds["key"])
+        self.running = True
+        self.last_heartbeat_time = 0.0
+        self.current_job_id: Optional[str] = None
+        self.idle_start_time = time.time()
+
+        # Signal handlers for graceful exit
+        signal.signal(signal.SIGINT, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+
+    def _handle_signal(self, signum, frame):
+        logger.warning(f"Received shutdown signal ({signum}). Initiating graceful offline shutdown...")
+        self.running = False
+
+    def send_heartbeat(self, state: Optional[str] = None):
+        """Update worker_status row with current heartbeat and state."""
+        now_time = time.time()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        update_data = {"last_heartbeat": now_iso}
+
+        if state is not None:
+            update_data["state"] = state
+            update_data["state_changed_at"] = now_iso
+
+        update_data["current_job"] = self.current_job_id
+
+        try:
+            self.client.table("worker_status").update(update_data).eq("id", 1).execute()
+            self.last_heartbeat_time = now_time
+        except Exception as e:
+            logger.warning(f"Failed to send worker heartbeat: {e}")
+
+    def requeue_stale_jobs(self):
+        """Requeue jobs stuck in 'processing' without activity > 30 minutes."""
+        try:
+            cutoff = (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=STALE_JOB_TIMEOUT_SEC)
+            ).isoformat()
+            # Select processing jobs with started_at < cutoff
+            res = (
+                self.client.table("jobs")
+                .select("id, original_filename, started_at")
+                .eq("status", "processing")
+                .lt("started_at", cutoff)
+                .execute()
+            )
+            for j in res.data or []:
+                jid = j["id"]
+                logger.warning(f"Requeueing stale job {jid} (started_at={j.get('started_at')}).")
+                self.client.table("jobs").update({
+                    "status": "queued",
+                    "started_at": None,
+                    "stage": "requeued",
+                    "progress": 0,
+                }).eq("id", jid).execute()
+        except Exception as e:
+            logger.warning(f"Error checking stale jobs: {e}")
+
+    def claim_next_job(self) -> Optional[dict]:
+        """Atomically claim the oldest queued job (FIFO)."""
+        try:
+            # Query oldest queued job
+            res = (
+                self.client.table("jobs")
+                .select("*")
+                .eq("status", "queued")
+                .order("created_at", desc=False)
+                .limit(1)
+                .execute()
+            )
+            if not res.data:
+                return None
+
+            candidate = res.data[0]
+            job_id = candidate["id"]
+
+            # Atomic compare-and-set: update only if status is still 'queued'
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            claim_res = (
+                self.client.table("jobs")
+                .update({
+                    "status": "processing",
+                    "started_at": now_iso,
+                    "stage": "starting",
+                    "progress": 5,
+                })
+                .eq("id", job_id)
+                .eq("status", "queued")
+                .execute()
+            )
+
+            if claim_res.data:
+                logger.info(f"Successfully claimed job {job_id} ({candidate.get('original_filename')}) via atomic CAS.")
+                return candidate
+            else:
+                logger.info(f"Job {job_id} was claimed by another worker concurrently.")
+                return None
+
+        except Exception as e:
+            logger.warning(f"Error querying/claiming next job: {e}")
+            return None
+
+    def process_job(self, job: dict):
+        """Execute end-to-end processing for a single claimed job."""
+        job_id = job["id"]
+        filename = job.get("original_filename", "audio.wav")
+        remote_input = job.get("input_path")
+        model = job.get("model", "default")
+        language = job.get("language", "auto")
+
+        self.current_job_id = job_id
+        self.send_heartbeat(state="busy")
+        start_t = time.time()
+
+        with tempfile.TemporaryDirectory(prefix=f"worker_job_{job_id[:8]}_") as tmpdir:
+            work_path = Path(tmpdir)
+            local_input = work_path / filename
+
+            try:
+                # 1. Download input audio
+                logger.info(f"Downloading input audio from 'inputs/{remote_input}'...")
+                self.client.table("jobs").update({"stage": "downloading", "progress": 10}).eq("id", job_id).execute()
+                self.send_heartbeat()
+
+                input_bytes = self.client.storage.from_("inputs").download(remote_input)
+                with open(local_input, "wb") as f:
+                    f.write(input_bytes)
+
+                logger.info(f"Downloaded {filename} ({len(input_bytes) / (1024*1024):.2f} MB).")
+
+                # 2. Progress callback adapter
+                def progress_cb(stage: str, pct: int):
+                    try:
+                        self.client.table("jobs").update({"stage": stage, "progress": pct}).eq("id", job_id).execute()
+                        self.send_heartbeat()
+                    except Exception as err:
+                        logger.warning(f"Failed to update progress to Supabase: {err}")
+
+                # 3. Run Standalone Pipeline
+                options = {
+                    "song_id": job_id,
+                    "title": Path(filename).stem.replace("_", " ").title(),
+                    "model": model,
+                    "language": language,
+                    "output_dir": work_path,
+                    "device": "cuda",
+                }
+                logger.info(f"Invoking pipeline.process with model='{model}', language='{language}'...")
+                stempack_path = pipeline_process(
+                    audio_path=local_input,
+                    options=options,
+                    progress_callback=progress_cb,
+                )
+
+                # 4. Upload output package to 'outputs' bucket
+                logger.info(f"Uploading stempack {stempack_path.name} to 'outputs' bucket...")
+                self.client.table("jobs").update({"stage": "uploading", "progress": 95}).eq("id", job_id).execute()
+                self.send_heartbeat()
+
+                with open(stempack_path, "rb") as f:
+                    pkg_bytes = f.read()
+
+                remote_output_name = f"{job_id}.stempack.zip"
+                self.client.storage.from_("outputs").upload(
+                    path=remote_output_name,
+                    file=pkg_bytes,
+                    file_options={"content-type": "application/zip"},
+                )
+
+                # 5. Clean up remote input file (PRD Section 6)
+                try:
+                    logger.info(f"Cleaning up remote input 'inputs/{remote_input}'...")
+                    self.client.storage.from_("inputs").remove([remote_input])
+                except Exception as clean_err:
+                    logger.warning(f"Failed to delete remote input file: {clean_err}")
+
+                # 6. Mark job done
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                elapsed = time.time() - start_t
+                logger.info(f"Job {job_id} completed successfully in {elapsed:.1f}s.")
+                self.client.table("jobs").update({
+                    "status": "done",
+                    "output_path": remote_output_name,
+                    "stage": "done",
+                    "progress": 100,
+                    "finished_at": now_iso,
+                    "error": None,
+                }).eq("id", job_id).execute()
+
+            except Exception as e:
+                elapsed = time.time() - start_t
+                error_msg = f"Worker pipeline error after {elapsed:.1f}s: {e}"
+                logger.error(error_msg, exc_info=True)
+
+                # Clean up remote input if present
+                if remote_input:
+                    try:
+                        self.client.storage.from_("inputs").remove([remote_input])
+                    except Exception:
+                        pass
+
+                # Mark job failed, but worker continues!
+                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                self.client.table("jobs").update({
+                    "status": "failed",
+                    "stage": "failed",
+                    "error": error_msg[:500],
+                    "finished_at": now_iso,
+                }).eq("id", job_id).execute()
+
+            finally:
+                self.current_job_id = None
+                self.idle_start_time = time.time()
+                self.send_heartbeat(state="online")
+
+    def run(self):
+        """Main worker execution loop."""
+        logger.info("Initializing Splislices Worker...")
+        self.send_heartbeat(state="online")
+        logger.info(f"Worker is ONLINE. Listening for jobs (poll={POLL_INTERVAL_SEC}s, idle_timeout={IDLE_TIMEOUT_SEC/60:.0f}m)...")
+
+        try:
+            while self.running:
+                # 1. Heartbeat check
+                if time.time() - self.last_heartbeat_time >= HEARTBEAT_INTERVAL_SEC:
+                    self.send_heartbeat()
+
+                # 2. Stale job recovery
+                self.requeue_stale_jobs()
+
+                # 3. Check and claim job
+                job = self.claim_next_job()
+                if job:
+                    self.process_job(job)
+                else:
+                    # Check idle timeout
+                    idle_sec = time.time() - self.idle_start_time
+                    if idle_sec >= IDLE_TIMEOUT_SEC:
+                        logger.info(f"Worker idle for {idle_sec/60:.1f} minutes (>= {IDLE_TIMEOUT_SEC/60:.0f}m). Shutting down automatically.")
+                        break
+
+                time.sleep(POLL_INTERVAL_SEC)
+
+        finally:
+            logger.info("Setting worker state to OFFLINE...")
+            self.current_job_id = None
+            self.send_heartbeat(state="offline")
+            logger.info("Splislices Worker gracefully exited.")
+
+
+if __name__ == "__main__":
+    worker = SplislicesWorker()
+    worker.run()

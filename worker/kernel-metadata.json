@@ -1,7 +1,7 @@
 {
   "id": "rayhanrajhendra/splislices-worker",
   "title": "Splislices Worker",
-  "code_file": "worker_init.ipynb",
+  "code_file": "splislices_worker.ipynb",
   "language": "python",
   "kernel_type": "notebook",
   "is_private": true,
