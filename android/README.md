@@ -2,7 +2,7 @@
 
 Modul aplikasi Android Splislices: Pemutar multi-stem mandiri dengan kontrol volume independen per stem, penyesuaian tempo, transpose pitch real-time, dan A-B loop bebas klik.
 
-Pada Gerbang 4-0, Android masih memakai pemutar uji Tahap 3. Gerbang 4-1 menambahkan impor atomik untuk paket 1.0.0 dan 1.1.0. Pemutar final dan editor menyusul pada Gerbang 4-2 dan 4-3.
+Pada Gerbang 4-1, buka Library → + → Choose file untuk mengimpor paket 1.0.0 atau 1.1.0. Paket masuk Library setelah berkas tervalidasi dan stem berhasil didekode. Paket yang sudah tersimpan ditolak saat diimpor ulang. Tekan lama judul Library pada build debug untuk menampilkan antrean demo. Ketuk lagu untuk membuka pemutar uji. Pemutar final dan editor menyusul pada Gerbang 4-2 dan 4-3.
 
 ## Arsitektur
 

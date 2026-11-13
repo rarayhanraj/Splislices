@@ -6,6 +6,7 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 ## [Belum dirilis]
 
 ### Ditambah
+- Library Android dengan pencarian, pengurutan tersimpan, Add song, status worker demo, dan impor atomik paket 1.0.0 serta 1.1.0.
 - Paket lagu skema 1.1.0 menyimpan timestamp kata opsional dari Whisper Large-v3-Turbo. Jika hasil awal gagal validasi, pipeline mencoba lagi dalam batas waktu baris yang sama. Validator menerima paket 1.0.0 dan 1.1.0.
 - Aplikasi Android pemutar multi-stem (`android/`):
   - Antarmuka Jetpack Compose Material 3 dengan kontrol volume per stem, mute, tempo (BPM), transpose (-6 s.d. +6 semitone), A-B loop bebas klik, dan pemilih paket via Storage Access Framework (SAF).
