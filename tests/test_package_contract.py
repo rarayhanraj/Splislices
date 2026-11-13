@@ -101,51 +101,40 @@ def test_words_optional_and_checked_in_package(packages, tmp_path):
     assert any("does not match" in error for error in validate_stempack(tmp_path).errors)
 
 
-@pytest.mark.parametrize("retry_end", [None, 1.8, 2.5])
-def test_whisper_alignment_preserves_lines_and_converts_numpy_timestamps(monkeypatch, retry_end):
+@pytest.mark.parametrize("valid_words", [True, False])
+def test_whisper_uses_native_word_timestamp_lines(monkeypatch, tmp_path, valid_words):
     import sys
     from types import SimpleNamespace
 
     import numpy as np
-    from pipeline.lyrics import _align_words
+    from pipeline import lyrics
 
-    calls = []
+    audio_file = tmp_path / "vocals.wav"
+    audio_file.touch()
+    monkeypatch.setattr(lyrics, "_read_vocal_audio", lambda _: (np.ones((100, 1)), 16000))
+    options = {}
 
-    def add_word_timestamps(**kwargs):
-        segment = kwargs["segments"][0]
-        calls.append((segment["seek"], kwargs["num_frames"]))
-        end = retry_end if segment["seek"] else (2.5 if retry_end else 1.8)
-        segment["start"] = 1.2
-        segment["end"] = 1.8
-        segment["words"] = [
-            {"word": " Hello", "start": np.float64(1.2), "end": np.float64(1.5)},
-            {"word": " again!", "start": np.float64(1.5), "end": np.float64(end)},
-        ]
+    class Model:
+        def transcribe(self, audio, **kwargs):
+            options.update(kwargs)
+            words = [
+                {"word": " Hello", "start": 1.2, "end": 1.5},
+                {"word": " again!", "start": 1.5, "end": 3.0 if not valid_words else 1.8},
+            ]
+            return {"language": "en", "segments": [{
+                "id": 1, "text": "Hello again!", "start": 1.1, "end": 1.9, "words": words,
+            }]}
 
-    class Mel:
-        shape = (80, 200)
+    fake_whisper = SimpleNamespace(load_model=lambda *args, **kwargs: Model(), load_audio=lambda _: object())
+    monkeypatch.setitem(sys.modules, "whisper", fake_whisper)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
 
-        def __getitem__(self, key):
-            return self
+    lines = lyrics.transcribe_lyrics(audio_file, language="en", device="cpu")
 
-        def to(self, device):
-            return self
-
-    monkeypatch.setitem(sys.modules, "whisper.audio", SimpleNamespace(
-        FRAMES_PER_SECOND=10, N_FRAMES=100, N_SAMPLES=16000, log_mel_spectrogram=lambda *args, **kwargs: Mel(),
-        pad_or_trim=lambda mel, length: mel,
-    ))
-    monkeypatch.setitem(sys.modules, "whisper.timing", SimpleNamespace(add_word_timestamps=add_word_timestamps))
-    monkeypatch.setitem(sys.modules, "whisper.tokenizer", SimpleNamespace(get_tokenizer=lambda *args, **kwargs: None))
-
-    model = SimpleNamespace(dims=SimpleNamespace(n_mels=80), is_multilingual=True, num_languages=99, device="cpu")
-    segment = {"id": 1, "seek": 0, "text": " Hello again!", "start": 1.0, "end": 2.0}
-    words = dict(_align_words(model, None, [segment], "en"))[1]
-
-    assert (segment["start"], segment["end"], segment["text"]) == (1.0, 2.0, " Hello again!")
-    errors = validate_lyric_words({"start_sec": 1.0, "end_sec": 2.0, "text": "Hello again!", "words": words})
-    assert calls == ([(0, 100), (10, 10)] if retry_end else [(0, 100)])
-    assert bool(errors) == (retry_end == 2.5)
+    assert options["word_timestamps"] is True
+    assert len(lines) == 1
+    assert (lines[0].start_sec, lines[0].end_sec) == (1.1, 1.9)
+    assert (lines[0].words is not None) is valid_words
 
 
 def test_frozen_chord_qualities_completeness():

@@ -1,7 +1,7 @@
 # Splislices Pipeline
 
 Paket Python mandiri untuk memproses rekaman lagu menjadi paket multitrack terkompresi `.stempack.zip` tanpa dependensi ke Kaggle atau Supabase.
-Pipeline versi 1.1.1. Keluaran baru memakai skema 1.1.0. Validator menerima 1.0.0 dan 1.1.0.
+Pipeline versi 1.2.0. Whisper menentukan batas baris lirik dan timestamp kata melalui mode word timestamps. Keluaran baru memakai skema 1.1.0. Validator menerima 1.0.0 dan 1.1.0.
 
 ## Antarmuka Utama
 

@@ -37,7 +37,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("splislices.worker")
-WORKER_VERSION = "1.1.1"
+WORKER_VERSION = "1.2.0"
 
 # Worker Timing Constants (PRD Section 8)
 HEARTBEAT_INTERVAL_SEC = 30.0

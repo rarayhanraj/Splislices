@@ -1,12 +1,12 @@
 """
 Splislices Pipeline Constants and Package Contract Specifications.
 schema_version: "1.1.0"
-pipeline_version: "1.1.1"
+pipeline_version: "1.2.0"
 """
 
 SCHEMA_VERSION = "1.1.0"
 SUPPORTED_SCHEMA_VERSIONS = ("1.0.0", SCHEMA_VERSION)
-PIPELINE_VERSION = "1.1.1"
+PIPELINE_VERSION = "1.2.0"
 LYRIC_WORD_BOUNDARY_TOLERANCE_SEC = 0.01
 
 # 15 frozen chord qualities from BTC Large Vocabulary checkpoint (ADR 0004)
