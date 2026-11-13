@@ -1,7 +1,7 @@
 # Splislices Pipeline
 
 Paket Python mandiri untuk memproses rekaman lagu menjadi paket multitrack terkompresi `.stempack.zip` tanpa dependensi ke Kaggle atau Supabase.
-Bagian dari proyek **Splislices** (Tahap 2).
+Pipeline versi 1.1.1. Keluaran baru memakai skema 1.1.0. Validator menerima 1.0.0 dan 1.1.0.
 
 ## Antarmuka Utama
 
@@ -25,7 +25,7 @@ output_zip = process(
     progress_callback=lambda stage, pct: print(f"[{pct}%] {stage}"),
 )
 
-# Memvalidasi integritas paket lagu terhadap kontrak schema_version 1.0.0
+# Memvalidasi paket skema 1.0.0 atau 1.1.0
 result = validate_stempack(output_zip)
 print(result.summary())  # 'VALID' atau rincian error
 ```
@@ -35,7 +35,7 @@ print(result.summary())  # 'VALID' atau rincian error
 ## Modul-Modul Pipeline
 
 1. **`pipeline.decode` (`decode.py`)**:
-   - Mendekode berbagai format input audio/video (`MP3`, `MP4/M4A`, `WAV`, `FLAC`, `OGG`) menjadi WAV stereo standar 44.1 kHz via FFmpeg.
+   - Mendekode berbagai format input audio/video (`MP3`, `MP4/M4A`, `WAV`, `FLAC`, `AIFF`, `OGG`) menjadi WAV stereo standar 44.1 kHz via FFmpeg.
    - Mengambil metadata durasi, sample rate, dan jumlah saluran via `ffprobe`.
 
 2. **`pipeline.separate` (`separate.py`)**:
@@ -54,7 +54,7 @@ print(result.summary())  # 'VALID' atau rincian error
 4. **`pipeline.lyrics` (`lyrics.py`)**:
    - Transkripsi lirik pada stem vokal terisolasi menggunakan model **Whisper Large-v3-Turbo FP16**.
    - Dilengkapi pencegahan halusinasi: `condition_on_previous_text=False`, `temperature=0.0`, dan *energy gating* pada bagian vokal hening.
-   - Menghasilkan timestamp per baris (`start_sec`, `end_sec`, `text`).
+   - Mempertahankan teks dan waktu transkripsi standar. Jika penyelarasan kata awal gagal validasi, coba lagi dengan audio di dalam batas baris. `words` opsional disimpan jika seluruh kata lolos, dengan waktu absolut lagu.
 
 5. **`pipeline.encode` (`encode.py`)**:
    - Meng-encode seluruh stem WAV ternormalisasi menjadi berkas Opus VBR via FFmpeg `libopus`.
@@ -65,11 +65,13 @@ print(result.summary())  # 'VALID' atau rincian error
    - Memanggil `pipeline.validator` sebelum menyelesaikan paket untuk menjamin 100% kepatuhan kontrak.
 
 7. **`pipeline.validator` (`validator.py`)**:
-   - Validator independen untuk memverifikasi kepatuhan paket terhadap `schema_version: "1.0.0"` dan 15 enum kualitas akord BTC yang dibekukan (ADR 0004).
+   - Validator independen memeriksa skema 1.0.0 dan 1.1.0, 15 nilai enum akord BTC, dan integritas timestamp kata bila tersedia.
 
 ---
 
-## Kontrak Paket Lagu (`schema_version: "1.0.0"`)
+## Kontrak Paket Lagu
+
+Pada skema 1.1.0, baris `lyrics.json` dapat memiliki `words` yang berisi objek `{text, start_sec, end_sec}`. Waktu kata dalam detik absolut, berurutan, berdurasi positif, dan tanpa tumpang tindih. Batas baris memakai toleransi 0,01 detik. Gabungkan `text` dari semua entri dalam urutan dan trim tepinya untuk memperoleh teks baris. Spasi awal antar kata merupakan bagian dari data. Paket 1.0.0 tetap memakai waktu per baris.
 
 Format berkas di dalam zip:
 ```

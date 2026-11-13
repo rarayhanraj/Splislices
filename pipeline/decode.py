@@ -65,7 +65,7 @@ def decode_to_wav(
 ) -> Tuple[Path, AudioInfo]:
     """
     Decode input file to a 16-bit or 32-bit float stereo WAV at target_sr.
-    Works for MP3, MP4/M4A, WAV, FLAC, OGG.
+    Works for MP3, MP4/M4A, WAV, FLAC, AIFF, OGG.
     """
     input_path = Path(input_path).resolve()
     output_wav_path = Path(output_wav_path).resolve()

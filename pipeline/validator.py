@@ -1,20 +1,23 @@
 """
 Splislices Package Validator.
-Validates .stempack.zip packages against schema_version "1.0.0" and ADR 0004.
+Validates .stempack.zip packages against schema versions 1.0.0 and 1.1.0.
 """
 
 import json
+import math
 import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Union
 
 from pipeline.constants import (
     ADAPTIVE_BITRATE_TIERS,
     FROZEN_CHORD_QUALITIES,
+    LYRIC_WORD_BOUNDARY_TOLERANCE_SEC,
     MODEL_REGISTRY,
     SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
     VALID_ROOTS,
 )
 
@@ -51,9 +54,20 @@ def validate_stempack(package_path: Union[str, Path]) -> ValidationResult:
         return ValidationResult(valid=False, errors=[f"Unknown path type: {path}"])
 
 
+def _validate_schema_versions(documents: dict, errors: List[str]) -> None:
+    expected = documents.get("meta.json", {}).get("schema_version")
+    for filename, document in documents.items():
+        version = document.get("schema_version")
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
+            errors.append(f"{filename} schema_version {version!r} is unsupported")
+        elif "meta.json" in documents and version != expected:
+            errors.append(f"{filename} schema_version {version!r} does not match meta.json ({expected!r})")
+
+
 def _validate_zip(zip_path: Path) -> ValidationResult:
     errors: List[str] = []
     warnings: List[str] = []
+    documents = {}
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -67,6 +81,8 @@ def _validate_zip(zip_path: Path) -> ValidationResult:
             if "meta.json" in file_names:
                 try:
                     meta = json.loads(zf.read("meta.json").decode("utf-8"))
+                    if isinstance(meta, dict):
+                        documents["meta.json"] = meta
                     _validate_meta(meta, file_names, errors, warnings)
                 except Exception as e:
                     errors.append(f"Failed to parse meta.json: {e}")
@@ -74,6 +90,8 @@ def _validate_zip(zip_path: Path) -> ValidationResult:
             if "chords.json" in file_names:
                 try:
                     chords = json.loads(zf.read("chords.json").decode("utf-8"))
+                    if isinstance(chords, dict):
+                        documents["chords.json"] = chords
                     _validate_chords(chords, errors, warnings)
                 except Exception as e:
                     errors.append(f"Failed to parse chords.json: {e}")
@@ -81,6 +99,8 @@ def _validate_zip(zip_path: Path) -> ValidationResult:
             if "lyrics.json" in file_names:
                 try:
                     lyrics = json.loads(zf.read("lyrics.json").decode("utf-8"))
+                    if isinstance(lyrics, dict):
+                        documents["lyrics.json"] = lyrics
                     _validate_lyrics(lyrics, errors, warnings)
                 except Exception as e:
                     errors.append(f"Failed to parse lyrics.json: {e}")
@@ -88,12 +108,14 @@ def _validate_zip(zip_path: Path) -> ValidationResult:
     except Exception as e:
         errors.append(f"Error inspecting zip file: {e}")
 
+    _validate_schema_versions(documents, errors)
     return ValidationResult(valid=(len(errors) == 0), errors=errors, warnings=warnings)
 
 
 def _validate_directory(dir_path: Path) -> ValidationResult:
     errors: List[str] = []
     warnings: List[str] = []
+    documents = {}
 
     file_names = set(
         p.relative_to(dir_path).as_posix()
@@ -109,6 +131,8 @@ def _validate_directory(dir_path: Path) -> ValidationResult:
         try:
             with open(dir_path / "meta.json", "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if isinstance(meta, dict):
+                documents["meta.json"] = meta
             _validate_meta(meta, file_names, errors, warnings)
         except Exception as e:
             errors.append(f"Failed to parse meta.json: {e}")
@@ -117,6 +141,8 @@ def _validate_directory(dir_path: Path) -> ValidationResult:
         try:
             with open(dir_path / "chords.json", "r", encoding="utf-8") as f:
                 chords = json.load(f)
+            if isinstance(chords, dict):
+                documents["chords.json"] = chords
             _validate_chords(chords, errors, warnings)
         except Exception as e:
             errors.append(f"Failed to parse chords.json: {e}")
@@ -125,18 +151,17 @@ def _validate_directory(dir_path: Path) -> ValidationResult:
         try:
             with open(dir_path / "lyrics.json", "r", encoding="utf-8") as f:
                 lyrics = json.load(f)
+            if isinstance(lyrics, dict):
+                documents["lyrics.json"] = lyrics
             _validate_lyrics(lyrics, errors, warnings)
         except Exception as e:
             errors.append(f"Failed to parse lyrics.json: {e}")
 
+    _validate_schema_versions(documents, errors)
     return ValidationResult(valid=(len(errors) == 0), errors=errors, warnings=warnings)
 
 
 def _validate_meta(meta: dict, file_names: set, errors: List[str], warnings: List[str]) -> None:
-    # Schema version
-    if meta.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"meta.json schema_version must be '{SCHEMA_VERSION}', got '{meta.get('schema_version')}'")
-
     # UUID
     song_id = meta.get("song_id")
     try:
@@ -195,9 +220,6 @@ def _validate_meta(meta: dict, file_names: set, errors: List[str], warnings: Lis
 
 
 def _validate_chords(chords: dict, errors: List[str], warnings: List[str]) -> None:
-    if chords.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"chords.json schema_version must be '{SCHEMA_VERSION}', got '{chords.get('schema_version')}'")
-
     if not chords.get("model"):
         errors.append("chords.json missing model name")
 
@@ -246,9 +268,46 @@ def _validate_chords(chords: dict, errors: List[str], warnings: List[str]) -> No
             errors.append(f"chords.json segment [{idx}] confidence must be in [0.0, 1.0], got {conf}")
 
 
+def _is_time(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def validate_lyric_words(line: dict) -> List[str]:
+    words = line["words"]
+    if not isinstance(words, list) or not words:
+        return ["words must be a nonempty array"]
+    if not _is_time(line["start_sec"]) or not _is_time(line["end_sec"]) or not isinstance(line["text"], str):
+        return ["words require valid line timing and text"]
+
+    tolerance = LYRIC_WORD_BOUNDARY_TOLERANCE_SEC
+    previous_end = 0.0
+    word_texts = []
+    errors = []
+    for index, word in enumerate(words):
+        if not isinstance(word, dict):
+            errors.append(f"word [{index}] must be an object")
+            continue
+        text = word.get("text")
+        start, end = word.get("start_sec"), word.get("end_sec")
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"word [{index}] must have nonempty text")
+        else:
+            word_texts.append(text)
+        if not _is_time(start) or not _is_time(end) or end <= start:
+            errors.append(f"word [{index}] must have finite, positive duration")
+            continue
+        if start < previous_end:
+            errors.append(f"word [{index}] overlaps or is out of order")
+        if start < line["start_sec"] - tolerance or end > line["end_sec"] + tolerance:
+            errors.append(f"word [{index}] is outside its line")
+        previous_end = end
+    # Whisper keeps leading spaces on tokens so even punctuation can be rejoined exactly.
+    if "".join(word_texts).strip() != line["text"]:
+        errors.append("words do not reconstruct line text")
+    return errors
+
+
 def _validate_lyrics(lyrics: dict, errors: List[str], warnings: List[str]) -> None:
-    if lyrics.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"lyrics.json schema_version must be '{SCHEMA_VERSION}', got '{lyrics.get('schema_version')}'")
 
     if not lyrics.get("source"):
         errors.append("lyrics.json missing source model name")
@@ -266,7 +325,15 @@ def _validate_lyrics(lyrics: dict, errors: List[str], warnings: List[str]) -> No
         end = line.get("end_sec")
         text = line.get("text")
 
-        if start is None or end is None or start < 0 or end < start:
+        if not _is_time(start) or not _is_time(end) or end < start:
             errors.append(f"lyrics.json line [{idx}] has invalid timing: start={start}, end={end}")
         if not isinstance(text, str):
             errors.append(f"lyrics.json line [{idx}] text must be string")
+        if "words" in line:
+            if lyrics.get("schema_version") != SCHEMA_VERSION:
+                errors.append(f"lyrics.json line [{idx}] words require schema_version {SCHEMA_VERSION}")
+            else:
+                errors.extend(
+                    f"lyrics.json line [{idx}]: {error}"
+                    for error in validate_lyric_words({"start_sec": start, "end_sec": end, "text": text, "words": line["words"]})
+                )

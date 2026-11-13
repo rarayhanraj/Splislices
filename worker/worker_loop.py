@@ -37,6 +37,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("splislices.worker")
+WORKER_VERSION = "1.1.1"
 
 # Worker Timing Constants (PRD Section 8)
 HEARTBEAT_INTERVAL_SEC = 30.0
@@ -308,7 +309,7 @@ class SplislicesWorker:
 
     def run(self):
         """Main worker execution loop."""
-        logger.info("Initializing Splislices Worker...")
+        logger.info("Initializing Splislices Worker %s...", WORKER_VERSION)
         self.send_heartbeat(state="online")
         logger.info(f"Worker is ONLINE. Listening for jobs (poll={POLL_INTERVAL_SEC}s, idle_timeout={IDLE_TIMEOUT_SEC/60:.0f}m)...")
 

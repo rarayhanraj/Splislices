@@ -14,9 +14,10 @@ Aplikasi Android untuk belajar lagu dengan pemisahan stem multi-track (vokal, dr
 
 | Versi App | Versi Worker | Schema Version (`schema_version`) | Pipeline Version | Catatan |
 | :--- | :--- | :--- | :--- | :--- |
-| `0.1.0` (Tahap 4) | `1.0.0` | `1.0.0` | `1.0.0` | Versi awal pemutar offline |
-| `0.2.0` (Tahap 5) | `1.0.0` | `1.0.0` | `1.0.0` | Integrasi Supabase |
-| `1.0.0` (Rilis v1) | `1.0.0` | `1.0.0` | `1.0.0` | Fitur P0 lengkap |
+| `0.0.1` (Tahap 3) | `1.0.0` | `1.0.0` | `1.0.0` | Pemutar uji |
+| `0.1.0` (target Tahap 4) | `1.0.0`, `1.1.0`, `1.1.1` | `1.0.0`, `1.1.0` | `1.0.0`, `1.1.0`, `1.1.1` | Target pemutar offline. Kompatibilitas impor Android diuji pada 4-1 |
+
+Pipeline dan worker 1.1.1 menghasilkan paket 1.1.0 dengan timestamp kata opsional. Validator Python menerima paket 1.0.0 dan 1.1.0.
 
 ## Menjalankan Pipeline & Worker
 

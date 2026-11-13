@@ -4,7 +4,7 @@ Embeds dependencies, model caching, standalone pipeline modules, and the worker 
 Refs: PRD Section 8, 9, 15 (Tahap 2).
 """
 
-import json
+import ast
 from pathlib import Path
 import nbformat as nbf
 
@@ -15,6 +15,13 @@ def read_file_content(path: Path) -> str:
 
 
 def build_worker_notebook(output_path: Path):
+    worker_loop_code = read_file_content(Path("worker/worker_loop.py"))
+    worker_version = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(worker_loop_code).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "WORKER_VERSION" for target in node.targets)
+    )
     nb = nbf.v4.new_notebook()
     nb.metadata = {
         "kernelspec": {
@@ -28,7 +35,7 @@ def build_worker_notebook(output_path: Path):
         },
     }
 
-    cells = []
+    cells = [nbf.v4.new_markdown_cell(f"# Splislices Worker {worker_version}")]
 
     # Cell 1: Environment check & pip installs
     c1_code = """# Cell 1: Environment Verification and Package Installation
@@ -185,7 +192,6 @@ print(f"==================================================")
     cells.append(nbf.v4.new_code_cell("\n".join(pipeline_code_builder)))
 
     # Cell 4: Production Worker Loop Execution
-    worker_loop_code = read_file_content(Path("worker/worker_loop.py"))
     # In the notebook, we execute the worker
     c4_code = f"""# Cell 4: Production Worker Loop Execution
 # Refs: PRD Section 8, 9, 15
@@ -195,7 +201,7 @@ print(f"==================================================")
     cells.append(nbf.v4.new_code_cell(c4_code))
 
     nb.cells = cells
-    with open(output_path, "w", encoding="utf-8") as f:
+    with open(output_path, "w", encoding="utf-8", newline="\n") as f:
         nbf.write(nb, f)
 
     print(f"Built production worker notebook at {output_path} ({len(cells)} cells).")

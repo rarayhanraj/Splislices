@@ -6,6 +6,7 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 ## [Belum dirilis]
 
 ### Ditambah
+- Paket lagu skema 1.1.0 menyimpan timestamp kata opsional dari Whisper Large-v3-Turbo. Jika hasil awal gagal validasi, pipeline mencoba lagi dalam batas waktu baris yang sama. Validator menerima paket 1.0.0 dan 1.1.0.
 - Aplikasi Android pemutar multi-stem (`android/`):
   - Antarmuka Jetpack Compose Material 3 dengan kontrol volume per stem, mute, tempo (BPM), transpose (-6 s.d. +6 semitone), A-B loop bebas klik, dan pemilih paket via Storage Access Framework (SAF).
   - Engine audio native C++17 (`splislices-audio`) menggunakan Oboe 1.9.3 dan SoundTouch.

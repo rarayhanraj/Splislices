@@ -25,8 +25,7 @@ except ImportError:
     sf = None
 from scipy.io import wavfile
 
-SCHEMA_VERSION = "1.0.0"
-PIPELINE_VERSION = "1.0.0"
+from pipeline.constants import PIPELINE_VERSION, SCHEMA_VERSION
 
 
 def generate_synthetic_audio(duration_sec: float = 4.0, sr: int = 44100) -> dict:
@@ -48,6 +47,7 @@ def create_synthetic_package(
     model_id: str = "bs_roformer_sw",
     duration_sec: float = 4.0,
     corrupt: bool = False,
+    schema_version: str = SCHEMA_VERSION,
 ) -> Path:
     """Create a synthetic .stempack.zip."""
     from pipeline.encode import calculate_adaptive_bitrate
@@ -102,7 +102,7 @@ def create_synthetic_package(
 
         # Build meta.json
         meta = {
-            "schema_version": SCHEMA_VERSION if not corrupt else "0.9.0",
+            "schema_version": schema_version if not corrupt else "0.9.0",
             "song_id": song_id,
             "title": "Synthetic Test Song",
             "artist": "Synthesizer Bot",
@@ -117,7 +117,7 @@ def create_synthetic_package(
                 "name": "BS-RoFormer 6-Stem" if not is_4stem else "HTDemucs Fine-Tuned 4-Stem",
                 "version": "1.0.0",
             },
-            "pipeline_version": PIPELINE_VERSION,
+            "pipeline_version": "1.0.0" if schema_version == "1.0.0" else PIPELINE_VERSION,
             "processed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "language": "en",
             "opus_bitrate_kbps": actual_bitrate,
@@ -131,7 +131,7 @@ def create_synthetic_package(
 
         # Build chords.json
         chords = {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "model": "btc_large_voca",
             "beats": [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5],
             "segments": [
@@ -156,7 +156,7 @@ def create_synthetic_package(
 
         # Build lyrics.json
         lyrics = {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": schema_version,
             "language": "en",
             "source": "openai/whisper-large-v3-turbo",
             "edited": False,
@@ -165,6 +165,15 @@ def create_synthetic_package(
                 {"start_sec": 2.2, "end_sec": 3.8, "text": "This is a synthetic song line two."},
             ],
         }
+        if schema_version == SCHEMA_VERSION:
+            for line in lyrics["lines"]:
+                words = line["text"].split()
+                start, end = line["start_sec"], line["end_sec"]
+                edges = [round(start + (end - start) * i / len(words), 2) for i in range(len(words) + 1)]
+                line["words"] = [
+                    {"text": (" " if i else "") + word, "start_sec": edges[i], "end_sec": edges[i + 1]}
+                    for i, word in enumerate(words)
+                ]
 
         with zipfile.ZipFile(output_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("meta.json", json.dumps(meta, indent=2))
@@ -180,5 +189,5 @@ def create_synthetic_package(
 if __name__ == "__main__":
     out_dir = Path("testdata/synthetic")
     create_synthetic_package(out_dir / "synthetic_6stem.stempack.zip", model_id="bs_roformer_sw")
-    create_synthetic_package(out_dir / "synthetic_4stem.stempack.zip", model_id="htdemucs_ft")
+    create_synthetic_package(out_dir / "synthetic_4stem.stempack.zip", model_id="htdemucs_ft", schema_version="1.0.0")
     create_synthetic_package(out_dir / "synthetic_corrupt.stempack.zip", corrupt=True)

@@ -2,6 +2,8 @@
 
 Modul aplikasi Android Splislices: Pemutar multi-stem mandiri dengan kontrol volume independen per stem, penyesuaian tempo, transpose pitch real-time, dan A-B loop bebas klik.
 
+Pada Gerbang 4-0, Android masih memakai pemutar uji Tahap 3. Gerbang 4-1 menambahkan impor atomik untuk paket 1.0.0 dan 1.1.0. Pemutar final dan editor menyusul pada Gerbang 4-2 dan 4-3.
+
 ## Arsitektur
 
 - **Bahasa & UI**: Kotlin, Jetpack Compose, Material Design 3.

@@ -141,7 +141,7 @@ def upload_and_process(
             client.table("jobs").update({"downloaded_at": now_iso}).eq("id", job_id).execute()
 
             # 5. Validate downloaded package
-            print(f"[VALIDATE] Validating package against schema_version '1.0.0'...")
+            print("[VALIDATE] Validating the downloaded package...")
             val = validate_stempack(local_pkg_path)
             print(f"[VALIDATE] Result: {val.summary()}")
             if not val.valid:
