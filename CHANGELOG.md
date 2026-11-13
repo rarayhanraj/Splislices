@@ -6,6 +6,16 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 ## [Belum dirilis]
 
 ### Ditambah
+- Aplikasi Android pemutar multi-stem (`android/`):
+  - Antarmuka Jetpack Compose Material 3 dengan kontrol volume per stem, mute, tempo (BPM), transpose (-6 s.d. +6 semitone), A-B loop bebas klik, dan pemilih paket via Storage Access Framework (SAF).
+  - Engine audio native C++17 (`splislices-audio`) menggunakan Oboe 1.9.3 dan SoundTouch.
+  - Arsitektur lock-free Single-Producer Single-Consumer (SPSC) Ring Buffer (`AudioRingBuffer.h`) yang memisahkan thread callback audio Oboe dari thread komputasi DSP.
+  - Pemisahan modul DSP mandiri (`DspCore.h`, `DspCore.cpp`) yang mengelola mixing multi-stem, gain, soft-limiter, micro-crossfade A-B loop (256 sampel), dan SoundTouch.
+  - Penyelarasan sample rate dinamis 48.000 Hz antara decoder Opus platform (`MediaCodec`) dan stream output Oboe.
+  - Pelacak crash global (`UncaughtExceptionHandler`) yang mencatat stacktrace ke berkas lokal privat `crash_dump.txt`.
+  - Pembacaan riwayat penghentian proses via `ActivityManager.getHistoricalProcessExitReasons` (API 31+).
+  - Metrik diagnostik komprehensif pada tombol "Copy Log": RAM Java Heap, Native Heap, Total PSS (`Debug.getMemoryInfo`), VmRSS (`/proc/self/status`), sample rate decoded vs stream vs meta.json, durasi dimainkan vs asli, XRuns total dan sejak play, XRuns/detik, latency output Oboe, waktu rata-rata/maksimum callback, dan drift antar-stem.
+  - Rangkaian pengujian unit Android di laptop: `AudioMathTest.kt` dan `DspCoreSimulationTest.kt`.
 - Paket Python mandiri `pipeline/` tanpa dependensi Kaggle/Supabase:
   - `pipeline.decode`: Dekode multi-format audio/video (MP3, M4A, WAV, FLAC, OGG) via FFmpeg.
   - `pipeline.separate`: Registry terpadu 3 model pemisah stem (`bs_roformer_sw` default, `htdemucs_6s`, `htdemucs_ft`), kalkulasi residu $other_{sisa}$, dan normalisasi *Single Joint Common Gain* anti-clipping.
@@ -27,6 +37,17 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 - Penetapan `BS-RoFormer-SW` (safetensors hasil audit VL-013) sebagai model pemisahan stem default, dengan `htdemucs_6s` dan `htdemucs_ft` tetap didukung.
 - Penetapan `openai/whisper-large-v3-turbo` FP16 di GPU sebagai mesin lirik produksi (ADR 0002).
 - Penetapan `BTC Large Vocabulary` dengan Softmax Probabilistic Voting 50% dan notasi flat enharmonik (**b**) sebagai mesin ekstraksi akord produksi (ADR 0003).
+
+### Diperbaiki
+- Perbaikan audio kresek dan buffer underrun (XRuns 746) melalui pengalihan seluruh pemrosesan mixing dan SoundTouch ke thread produsen independen dengan SPSC ring buffer (REV-005, ADR 0005).
+- Perbaikan lag dan force close pada kontrol cepat via penggabungan (coalescing) parameter tempo/transpose dan penghapusan race condition pada SoundTouch (REV-006).
+- Perbaikan nada drop ~1,47 semitone dan tempo lambat 8,8% melalui penyelarasan sample rate dekode Opus (48 kHz) dengan sample rate stream Oboe (48 kHz) (REV-007, ADR 0005).
+- Perbaikan buffer underrun saat penekanan kontrol beruntun/stres UI melalui prioritas audio real-time thread produsen (`nice -16`), peningkatan buffer hardware Oboe ke 4x burst (~8 ms), pre-filling ring buffer saat start dan seek, pembatasan laju (rate-limiting) parameter SoundTouch, dan prefetching memori mmap (`MADV_WILLNEED`) (REV-008, ADR 0006).
+- Penghapusan efek reverse audio saat seek mundur melalui isolasi drag UI dari eksekusi seek (seek hanya dikirim saat jari diangkat), micro fade-out (~8 ms) saat drag mulai, micro fade-in (~8 ms) setelah seek, dan pembersihan ring buffer serta SoundTouch seketika (REV-009, ADR 0006).
+- Penanganan jeda priming WSOLA SoundTouch pada operasi seek melalui keheningan terencana (*intentional silence*) hingga buffer terisi ambang aman, mengeliminasi pencatatan underrun/XRun palsu pada seek (REV-009, ADR 0006).
+- Pengaturan target pengisian ring buffer produsen ke 3584 frame (~74,6 ms) untuk memastikan latensi respons akustik slider volume tetap di bawah 100 ms (~89,2 ms total) (PLY-1, PLY-3).
+- Penambahan persistensi metrik dekode saat impor (`decode_stats.json`) dan pelaporan ukuran cache paket aktif serta total cache PCM pada bar diagnostik UI dan salinan log clipboard (ADR 0006).
+- Pembaruan komponen usang Compose `Divider` menjadi `HorizontalDivider`.
 
 ### Tahap 0 (Inisialisasi)
 - Inisialisasi kerangka repositori dan struktur direktori proyek (`android/`, `pipeline/`, `worker/`, `supabase/`, `testdata/synthetic/`).
