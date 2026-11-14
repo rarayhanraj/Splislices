@@ -13,15 +13,20 @@ import android.os.Build
 import android.os.Debug
 import android.util.Log
 import com.splislices.app.package_loader.StemPackage
+import com.splislices.app.library.PlayerSettings
+import com.splislices.app.library.tempoFactorForStep
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
@@ -128,6 +133,8 @@ class AudioPlayerManager(private val context: Context) {
 
     private val _currentPositionSec = MutableStateFlow(0.0)
     val currentPositionSec: StateFlow<Double> = _currentPositionSec.asStateFlow()
+    private val _seekRevision = MutableStateFlow(0)
+    val seekRevision = _seekRevision.asStateFlow()
 
     private val _totalDurationSec = MutableStateFlow(0.0)
     val totalDurationSec: StateFlow<Double> = _totalDurationSec.asStateFlow()
@@ -155,22 +162,14 @@ class AudioPlayerManager(private val context: Context) {
     private val _transpose = MutableStateFlow(0)
     val transpose: StateFlow<Int> = _transpose.asStateFlow()
 
-    // Loop
-    private val _loopEnabled = MutableStateFlow(false)
-    val loopEnabled: StateFlow<Boolean> = _loopEnabled.asStateFlow()
-
-    private val _loopStartSec = MutableStateFlow<Double?>(null)
-    val loopStartSec: StateFlow<Double?> = _loopStartSec.asStateFlow()
-
-    private val _loopEndSec = MutableStateFlow<Double?>(null)
-    val loopEndSec: StateFlow<Double?> = _loopEndSec.asStateFlow()
-
     // Diagnostics
     private val _diagnostics = MutableStateFlow(Diagnostics())
     val diagnostics: StateFlow<Diagnostics> = _diagnostics.asStateFlow()
 
     private val _isDecoding = MutableStateFlow(false)
     val isDecoding: StateFlow<Boolean> = _isDecoding.asStateFlow()
+    private val _loadProgress = MutableStateFlow<Int?>(null)
+    val loadProgress = _loadProgress.asStateFlow()
 
     // Noisy receiver
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -195,7 +194,7 @@ class AudioPlayerManager(private val context: Context) {
     }
 
     fun release() {
-        progressJob?.cancel()
+        scope.cancel()
         pause()
         try {
             context.unregisterReceiver(noisyReceiver)
@@ -251,113 +250,139 @@ class AudioPlayerManager(private val context: Context) {
     /**
      * Load and prepare a StemPackage for playback.
      */
-    fun loadPackage(pkg: StemPackage, onComplete: () -> Unit = {}) {
-        scope.launch(Dispatchers.IO) {
-            val loadStartTime = System.currentTimeMillis()
-            _isDecoding.value = true
-            pause()
-            NativeAudioEngine.nativeClearStems()
+    internal suspend fun loadPackage(pkg: StemPackage, timeline: SongTimeline) {
+        pause()
+        _loadProgress.value = null
+        _isDecoding.value = true
+        try {
+            withContext(Dispatchers.IO) {
+                val job = coroutineContext[Job]
+                val loadStartTime = System.currentTimeMillis()
+                NativeAudioEngine.nativeClearStems()
 
-            val stemStates = mutableListOf<StemState>()
-            var totalDecodeMs = 0L
-            var detectedSampleRate = 48000
-            var anyFreshDecode = false
+                val stemStates = mutableListOf<StemState>()
+                var totalDecodeMs = 0L
+                var detectedSampleRate = 48000
+                var anyFreshDecode = false
 
-            val pcmDir = File(pkg.rootDir, "stems_pcm")
-            pcmDir.mkdirs()
+                val pcmDir = File(pkg.rootDir, "stems_pcm")
+                pcmDir.mkdirs()
 
-            pkg.stems.forEachIndexed { index, stemInfo ->
-                val opusFile = stemInfo.localOpusFile
-                val pcmFile = File(pcmDir, "${stemInfo.id}.pcm")
+                pkg.stems.forEachIndexed { index, stemInfo ->
+                    job?.ensureActive()
+                    val opusFile = stemInfo.localOpusFile
+                    val pcmFile = File(pcmDir, "${stemInfo.id}.pcm")
 
-                if (opusFile != null && opusFile.exists()) {
-                    val decodeResult = if (pcmFile.exists() && pcmFile.length() > 0) {
-                        val frames = pcmFile.length() / (2 * 4) // stereo float
-                        DecodeResult(pcmFile, frames, 48000, 2, 0)
-                    } else {
-                        anyFreshDecode = true
-                        val res = OpusStemDecoder.decodeToRawPcm(opusFile, pcmFile, 48000)
-                        totalDecodeMs += res.decodeTimeMs
-                        res
-                    }
+                    if (opusFile != null && opusFile.exists()) {
+                        val bytes = pcmFile.length()
+                        val frames = bytes / 8 // stereo float
+                        val validCache = bytes % 8L == 0L && frames > 0 &&
+                            kotlin.math.abs(frames / 48_000.0 - pkg.durationSec) <= 1.0
+                        val decodeResult = if (validCache) {
+                            DecodeResult(pcmFile, frames, 48_000, 2, 0)
+                        } else {
+                            anyFreshDecode = true
+                            OpusStemDecoder.requireCacheSpace(pcmDir, pkg.durationSec, 1)
+                            _loadProgress.value = index * 100 / pkg.stems.size
+                            val temporary = File.createTempFile("decode-", ".pcm", pcmDir)
+                            try {
+                                val res = OpusStemDecoder.decodeToRawPcm(opusFile, temporary, 48_000,
+                                    expectedSeconds = pkg.durationSec, checkCancelled = { job?.ensureActive() }
+                                ) { frames ->
+                                    val fraction = (frames / (48_000 * pkg.durationSec)).coerceIn(0.0, 1.0)
+                                    _loadProgress.value = ((index + fraction) * 100 / pkg.stems.size).toInt().coerceAtMost(99)
+                                }
+                                check(res.channels == 2 && res.sampleRate == 48_000 && res.totalFrames > 0 &&
+                                    temporary.length() == res.totalFrames * 8 &&
+                                    kotlin.math.abs(res.totalFrames / 48_000.0 - pkg.durationSec) <= 1.0
+                                ) { "Invalid decoded audio for ${stemInfo.label}" }
+                                check(temporary.renameTo(pcmFile)) { "Could not save ${stemInfo.label} audio" }
+                                totalDecodeMs += res.decodeTimeMs
+                                res.copy(pcmFile = pcmFile)
+                            } finally {
+                                temporary.delete()
+                            }
+                        }
 
-                    detectedSampleRate = decodeResult.sampleRate
+                        detectedSampleRate = decodeResult.sampleRate
 
-                    // Load into native engine via mmap
-                    NativeAudioEngine.nativeLoadStemMmap(
-                        index = index,
-                        rawPcmPath = decodeResult.pcmFile.absolutePath,
-                        totalFrames = decodeResult.totalFrames
-                    )
+                        // Load into native engine via mmap
+                        check(NativeAudioEngine.nativeLoadStemMmap(
+                            index = index,
+                            rawPcmPath = decodeResult.pcmFile.absolutePath,
+                            totalFrames = decodeResult.totalFrames
+                        )) { "Could not load ${stemInfo.label}" }
 
-                    stemStates.add(
-                        StemState(
-                            id = stemInfo.id,
-                            label = stemInfo.label,
-                            volume = 1.0f,
-                            isMuted = false
+                        stemStates.add(
+                            StemState(
+                                id = stemInfo.id,
+                                label = stemInfo.label,
+                                volume = 1.0f,
+                                isMuted = false
+                            )
                         )
-                    )
+                    }
                 }
+
+                val decodeTimeForPkg = if (anyFreshDecode) {
+                    saveDecodeStats(pkg.rootDir, totalDecodeMs)
+                    totalDecodeMs
+                } else {
+                    loadDecodeStats(pkg.rootDir) ?: lastKnownDecodeTimeMs
+                }
+                if (decodeTimeForPkg > 0) {
+                    lastKnownDecodeTimeMs = decodeTimeForPkg
+                }
+                val loadedSource = if (anyFreshDecode) "fresh decode" else "cache"
+                val totalLoadTimeMs = System.currentTimeMillis() - loadStartTime
+
+                val activeCacheMb = getFolderSizeBytes(pcmDir) / (1024 * 1024)
+                val totalCacheMb = getTotalAllPcmCachesBytes() / (1024 * 1024)
+
+                _decodedSampleRate.value = detectedSampleRate
+                _stems.value = stemStates
+                _currentPackage.value = pkg
+                _totalDurationSec.value = pkg.durationSec
+                _currentPositionSec.value = 0.0
+
+                val baseBpm = pkg.bpm?.takeIf { it.isFinite() && it > 0 } ?: 120.0
+                _originalBpm.value = baseBpm
+                _currentBpm.value = Math.round(baseBpm).toInt()
+                _tempoPercent.value = 100
+                _transpose.value = 0
+
+                NativeAudioEngine.nativeSetTempo(1.0f)
+                NativeAudioEngine.nativeSetTranspose(0.0f)
+                NativeAudioEngine.nativeSetLoop(0, 0, false)
+                NativeAudioEngine.nativeConfigureMetronome(false, .75f, 2)
+                NativeAudioEngine.nativeSetBeats(timeline.beatFrames(detectedSampleRate))
+                NativeAudioEngine.nativeSeekTo(0)
+
+                _diagnostics.value = _diagnostics.value.copy(
+                    decodeTimeMs = lastKnownDecodeTimeMs,
+                    decodeAtImportMs = lastKnownDecodeTimeMs,
+                    loadedFrom = loadedSource,
+                    loadTimeMs = totalLoadTimeMs,
+                    activeCacheMb = activeCacheMb,
+                    totalCacheMb = totalCacheMb
+                )
             }
-
-            val decodeTimeForPkg = if (anyFreshDecode) {
-                saveDecodeStats(pkg.rootDir, totalDecodeMs)
-                totalDecodeMs
-            } else {
-                loadDecodeStats(pkg.rootDir) ?: lastKnownDecodeTimeMs
-            }
-            if (decodeTimeForPkg > 0) {
-                lastKnownDecodeTimeMs = decodeTimeForPkg
-            }
-            val loadedSource = if (anyFreshDecode) "fresh decode" else "cache"
-            val totalLoadTimeMs = System.currentTimeMillis() - loadStartTime
-
-            val activeCacheMb = getFolderSizeBytes(pcmDir) / (1024 * 1024)
-            val totalCacheMb = getTotalAllPcmCachesBytes() / (1024 * 1024)
-
-            _decodedSampleRate.value = detectedSampleRate
-            _stems.value = stemStates
-            _currentPackage.value = pkg
-            _totalDurationSec.value = pkg.durationSec
-
-            val baseBpm = pkg.bpm ?: 120.0
-            _originalBpm.value = baseBpm
-            _currentBpm.value = Math.round(baseBpm).toInt()
-            _tempoPercent.value = 100
-            _transpose.value = 0
-            _loopEnabled.value = false
-            _loopStartSec.value = null
-            _loopEndSec.value = null
-
-            NativeAudioEngine.nativeSetTempo(1.0f)
-            NativeAudioEngine.nativeSetTranspose(0.0f)
-            NativeAudioEngine.nativeSetLoop(0, 0, false)
-            NativeAudioEngine.nativeSeekTo(0)
-
-            _diagnostics.value = _diagnostics.value.copy(
-                decodeTimeMs = lastKnownDecodeTimeMs,
-                decodeAtImportMs = lastKnownDecodeTimeMs,
-                loadedFrom = loadedSource,
-                loadTimeMs = totalLoadTimeMs,
-                activeCacheMb = activeCacheMb,
-                totalCacheMb = totalCacheMb
-            )
+        } finally {
+            _loadProgress.value = null
             _isDecoding.value = false
-
-            scope.launch(Dispatchers.Main) {
-                onComplete()
-            }
         }
     }
 
     fun play() {
         if (_currentPackage.value == null) return
-        requestAudioFocus()
+        if (_currentPositionSec.value >= _totalDurationSec.value) seekToSeconds(0.0)
+        if (!requestAudioFocus()) return
         NativeAudioEngine.nativeRecordUiCommand("Play")
         if (NativeAudioEngine.nativeStart()) {
             _isPlaying.value = true
             startProgressTracking()
+        } else {
+            abandonAudioFocus()
         }
     }
 
@@ -366,6 +391,13 @@ class AudioPlayerManager(private val context: Context) {
         NativeAudioEngine.nativePause()
         _isPlaying.value = false
         abandonAudioFocus()
+    }
+
+    internal fun unload() {
+        pause()
+        NativeAudioEngine.nativeClearStems()
+        _currentPackage.value = null
+        _stems.value = emptyList()
     }
 
     fun togglePlayPause() {
@@ -387,6 +419,7 @@ class AudioPlayerManager(private val context: Context) {
         val targetFrame = (sec * sampleRate).toLong()
         NativeAudioEngine.nativeSeekTo(targetFrame)
         _currentPositionSec.value = sec
+        _seekRevision.value += 1
     }
 
     fun skipSeconds(deltaSec: Double) {
@@ -429,20 +462,20 @@ class AudioPlayerManager(private val context: Context) {
     }
 
     // Tempo controls (BPM based)
-    fun stepBpm(delta: Int) {
+    fun stepBpm(delta: Int): Float {
         NativeAudioEngine.nativeRecordUiCommand(if (delta > 0) "Tempo+" else "Tempo-")
-        val base = _originalBpm.value
-        val minBpm = Math.round(base * 0.50).toInt()
-        val maxBpm = Math.round(base * 1.50).toInt()
+        return setTempoStep((_currentPackage.value?.bpm?.let { _currentBpm.value } ?: _tempoPercent.value) + delta)
+    }
 
-        val newBpm = Math.max(minBpm, Math.min(maxBpm, _currentBpm.value + delta))
-        _currentBpm.value = newBpm
-
-        val factor = (newBpm.toDouble() / base).toFloat()
-        val percent = Math.round(factor * 100).toInt()
-        _tempoPercent.value = percent
-
+    private fun setTempoStep(step: Int): Float {
+        val base = _currentPackage.value?.bpm?.takeIf { it.isFinite() && it > 0 }
+        val target = (base ?: 100.0)
+        val bounded = step.coerceIn(Math.round(target * .5).toInt(), Math.round(target * 1.5).toInt())
+        val factor = tempoFactorForStep(bounded, base)
+        _currentBpm.value = if (base == null) Math.round(_originalBpm.value * factor).toInt() else bounded
+        _tempoPercent.value = Math.round(factor * 100)
         NativeAudioEngine.nativeSetTempo(factor)
+        return factor
     }
 
     fun resetTempo() {
@@ -456,7 +489,11 @@ class AudioPlayerManager(private val context: Context) {
     // Transpose controls (semitones: -6 to +6)
     fun stepTranspose(delta: Int) {
         NativeAudioEngine.nativeRecordUiCommand(if (delta > 0) "Transpose+" else "Transpose-")
-        val newT = Math.max(-6, Math.min(6, _transpose.value + delta))
+        setTranspose(_transpose.value + delta)
+    }
+
+    internal fun setTranspose(semitones: Int) {
+        val newT = semitones.coerceIn(-6, 6)
         _transpose.value = newT
         NativeAudioEngine.nativeSetTranspose(newT.toFloat())
     }
@@ -467,34 +504,33 @@ class AudioPlayerManager(private val context: Context) {
         NativeAudioEngine.nativeSetTranspose(0.0f)
     }
 
-    // Loop A-B
-    fun setPointA() {
-        NativeAudioEngine.nativeRecordUiCommand("SetA")
-        _loopStartSec.value = _currentPositionSec.value
-        updateNativeLoop()
+    internal fun setLoop(range: LoopRange?) {
+        val duration = _totalDurationSec.value
+        val valid = range?.takeIf { it.start >= 0 && it.start < it.end && it.end <= duration }
+        NativeAudioEngine.nativeRecordUiCommand(if (valid == null) "RemoveLoop" else "SetLoop")
+        val rate = _decodedSampleRate.value
+        NativeAudioEngine.nativeSetLoop(
+            ((valid?.start ?: 0.0) * rate).toLong(), ((valid?.end ?: 0.0) * rate).toLong(), valid != null
+        )
+        if (valid != null && _currentPositionSec.value >= valid.end) seekToSeconds(valid.start)
     }
 
-    fun setPointB() {
-        NativeAudioEngine.nativeRecordUiCommand("SetB")
-        _loopEndSec.value = _currentPositionSec.value
-        updateNativeLoop()
+    internal fun applySettings(settings: PlayerSettings, isOriginalVersion: Boolean = false) {
+        val factor = settings.playbackTempo(_currentPackage.value?.bpm, isOriginalVersion)
+        _currentBpm.value = Math.round(_originalBpm.value * factor).toInt()
+        _tempoPercent.value = Math.round(factor * 100)
+        NativeAudioEngine.nativeSetTempo(factor)
+        setTranspose(settings.transpose)
+        setLoop(settings.loop)
+        _stems.value.forEachIndexed { index, stem ->
+            val saved = settings.stems[stem.id]
+            setStemVolume(index, saved?.volume ?: settings.defaultStemVolume)
+            if (stem.isMuted != (saved?.isMuted ?: false)) toggleStemMute(index)
+        }
     }
 
-    fun toggleLoop() {
-        NativeAudioEngine.nativeRecordUiCommand("ToggleLoop")
-        _loopEnabled.value = !_loopEnabled.value
-        updateNativeLoop()
-    }
-
-    private fun updateNativeLoop() {
-        val sampleRate = _decodedSampleRate.value
-        val aSec = _loopStartSec.value ?: 0.0
-        val bSec = _loopEndSec.value ?: _totalDurationSec.value
-
-        val startFrame = (aSec * sampleRate).toLong()
-        val endFrame = (bSec * sampleRate).toLong()
-
-        NativeAudioEngine.nativeSetLoop(startFrame, endFrame, _loopEnabled.value)
+    internal fun setMetronome(enabled: Boolean, volume: Float, subdivision: Int) {
+        NativeAudioEngine.nativeConfigureMetronome(enabled, volume, subdivision)
     }
 
     private fun startProgressTracking() {
@@ -502,8 +538,17 @@ class AudioPlayerManager(private val context: Context) {
         progressJob = scope.launch {
             val sampleRate = _decodedSampleRate.value
             while (isActive && _isPlaying.value) {
+                if (!NativeAudioEngine.nativeIsPlaying()) {
+                    pause()
+                    break
+                }
                 val currentFrame = NativeAudioEngine.nativeGetCurrentSourceFrame()
-                _currentPositionSec.value = currentFrame.toDouble() / sampleRate
+                _currentPositionSec.value = (currentFrame.toDouble() / sampleRate).coerceAtMost(_totalDurationSec.value)
+                if (NativeAudioEngine.nativeIsDrained()) {
+                    _currentPositionSec.value = _totalDurationSec.value
+                    pause()
+                    break
+                }
                 delay(30)
             }
         }
@@ -540,7 +585,7 @@ class AudioPlayerManager(private val context: Context) {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val exitList = am.getHistoricalProcessExitReasons(context.packageName, 0, 1)
+                val exitList = am.getHistoricalProcessExitReasons(context.packageName, 0, 8)
                 val exit = exitList.firstOrNull()
                 if (exit != null) {
                     val reasonStr = when (exit.reason) {
@@ -557,7 +602,14 @@ class AudioPlayerManager(private val context: Context) {
                     val dumpSnippet = if (crashDump.exists()) {
                         " | Crash dump: " + crashDump.readText().take(120).replace("\n", " ")
                     } else ""
-                    "Reason: $reasonStr (${exit.description ?: "no desc"}), status: ${exit.status}$dumpSnippet"
+                    val crash = exitList.firstOrNull {
+                        it.reason in listOf(ApplicationExitInfo.REASON_ANR, ApplicationExitInfo.REASON_CRASH,
+                            ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_LOW_MEMORY)
+                    }
+                    val prior = if (crash != null && crash != exit)
+                        " | Earlier crash/ANR/OOM: reason=${crash.reason}, status=${crash.status}, time=${crash.timestamp}, ${crash.description}"
+                        else ""
+                    "Reason: $reasonStr (${exit.description ?: "no desc"}), status: ${exit.status}, time: ${exit.timestamp}$prior$dumpSnippet"
                 } else {
                     val crashDump = File(context.filesDir, "crash_dump.txt")
                     if (crashDump.exists()) {
@@ -658,8 +710,8 @@ class AudioPlayerManager(private val context: Context) {
         }
     }
 
-    private fun requestAudioFocus() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun requestAudioFocus(): Boolean {
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val attr = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -689,11 +741,15 @@ class AudioPlayerManager(private val context: Context) {
                 AudioManager.AUDIOFOCUS_GAIN
             )
         }
+        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) abandonAudioFocus()
+        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun abandonAudioFocus() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            val request = audioFocusRequest
+            audioFocusRequest = null
+            request?.let { audioManager.abandonAudioFocusRequest(it) }
         } else {
             @Suppress("DEPRECATION")
             audioManager.abandonAudioFocus(null)

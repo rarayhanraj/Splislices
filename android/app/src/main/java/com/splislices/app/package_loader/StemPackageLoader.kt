@@ -34,7 +34,8 @@ data class StemPackage(
     val opusBitrateKbps: Int,
     val stems: List<StemInfo>,
     val rootDir: File,
-    val album: String = ""
+    val album: String = "",
+    val processedAt: String? = null
 )
 
 object StemPackageLoader {
@@ -45,7 +46,10 @@ object StemPackageLoader {
      * Unpack a .stempack.zip from an InputStream (such as SAF Uri or local file)
      * into context.filesDir/packages/<songId>/
      */
-    fun unpackZip(context: Context, inputStream: InputStream): StemPackage {
+    fun unpackZip(
+        context: Context, inputStream: InputStream, versionId: String? = null,
+        checkCancelled: () -> Unit = {}, onProgress: (Int) -> Unit = {},
+    ): StemPackage {
         val packages = File(context.filesDir, "packages")
         check(packages.isDirectory || packages.mkdirs()) { "Cannot create package storage" }
         val stage = Files.createTempDirectory(packages.toPath(), ".import-").toFile()
@@ -56,6 +60,7 @@ object StemPackageLoader {
                     val buffer = ByteArray(64 * 1024)
                     var bytes = 0L
                     while (true) {
+                        checkCancelled()
                         val count = source.read(buffer)
                         if (count < 0) break
                         bytes += count
@@ -81,6 +86,7 @@ object StemPackageLoader {
                         zip.getInputStream(entry).use { source ->
                             out.outputStream().use { sink ->
                                 while (true) {
+                                    checkCancelled()
                                     val count = source.read(buffer)
                                     if (count < 0) break
                                     totalBytes += count
@@ -101,13 +107,20 @@ object StemPackageLoader {
                 require(document.getString("schema_version") == pkg.schemaVersion) { "Incompatible $name" }
                 document.getJSONArray(array)
             }
-            val destination = File(packages, pkg.songId)
+            val destination = File(packages, versionId ?: pkg.songId)
             require(!destination.exists()) { "This package is already in your library" }
             val pcm = File(stage, "stems_pcm")
             check(pcm.mkdir()) { "Cannot create decoded audio storage" }
+            OpusStemDecoder.requireCacheSpace(pcm, pkg.durationSec, pkg.stems.size)
             var decodeTime = 0L
-            for (stem in pkg.stems) {
-                val result = OpusStemDecoder.decodeToRawPcm(requireNotNull(stem.localOpusFile), requireNotNull(stem.localPcmFile))
+            for ((index, stem) in pkg.stems.withIndex()) {
+                val result = OpusStemDecoder.decodeToRawPcm(
+                    requireNotNull(stem.localOpusFile), requireNotNull(stem.localPcmFile),
+                    expectedSeconds = pkg.durationSec, checkCancelled = checkCancelled,
+                ) { frames ->
+                    val fraction = (frames / (48_000 * pkg.durationSec)).coerceIn(0.0, 1.0)
+                    onProgress(((index + fraction) * 100 / pkg.stems.size).toInt().coerceAtMost(99))
+                }
                 require(result.totalFrames > 0 && result.channels == 2 && result.sampleRate == 48_000) {
                     "Invalid audio in ${stem.file}"
                 }
@@ -117,6 +130,7 @@ object StemPackageLoader {
                 }
                 decodeTime += result.decodeTimeMs
             }
+            checkCancelled()
             File(stage, "decode_stats.json").writeText(JSONObject().put("decode_time_ms", decodeTime).toString())
             // The stage is invisible to Library and sits on the same filesystem as the destination.
             synchronized(this) {
@@ -202,7 +216,8 @@ object StemPackageLoader {
             opusBitrateKbps = opusBitrate,
             stems = stemsList,
             rootDir = packageDir,
-            album = json.optString("album", "")
+            album = json.optString("album", ""),
+            processedAt = json.optString("processed_at").takeIf { it.isNotBlank() && it != "null" }
         )
     }
 

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SpliSliceS.Launch" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowSplashScreenBackground">#101014</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/launcher_art</item>
+        <item name="android:windowBackground">#101014</item>
+    </style>
+</resources>

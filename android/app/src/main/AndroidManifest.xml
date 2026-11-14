@@ -6,15 +6,22 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@android:drawable/ic_media_play"
-        android:label="Splislices"
-        android:roundIcon="@android:drawable/ic_media_play"
+        android:icon="@drawable/launcher_art"
+        android:label="SpliSliceS"
+        android:roundIcon="@drawable/launcher_art"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/shared_originals" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true" android:screenOrientation="portrait"
-            android:theme="@android:style/Theme.Material.NoActionBar">
+            android:theme="@style/Theme.SpliSliceS.Launch">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

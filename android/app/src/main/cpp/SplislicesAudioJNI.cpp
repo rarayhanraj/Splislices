@@ -8,6 +8,29 @@ static AudioEngine* sAudioEngine = nullptr;
 extern "C" {
 
 JNIEXPORT jboolean JNICALL
+Java_com_splislices_app_audio_NativeAudioEngine_nativeIsDrained(JNIEnv*, jobject) {
+    return sAudioEngine && sAudioEngine->isDrained();
+}
+
+JNIEXPORT void JNICALL
+Java_com_splislices_app_audio_NativeAudioEngine_nativeSetBeats(
+    JNIEnv* env, jobject, jlongArray frames
+) {
+    if (!sAudioEngine) return;
+    const auto length = env->GetArrayLength(frames);
+    std::vector<int64_t> beats(length);
+    env->GetLongArrayRegion(frames, 0, length, beats.data());
+    sAudioEngine->setBeats(std::move(beats));
+}
+
+JNIEXPORT void JNICALL
+Java_com_splislices_app_audio_NativeAudioEngine_nativeConfigureMetronome(
+    JNIEnv*, jobject, jboolean enabled, jfloat volume, jint subdivision
+) {
+    if (sAudioEngine) sAudioEngine->configureMetronome(enabled, volume, subdivision);
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_splislices_app_audio_NativeAudioEngine_nativeInit(
     JNIEnv *env,
     jobject thiz,
@@ -16,8 +39,12 @@ Java_com_splislices_app_audio_NativeAudioEngine_nativeInit(
 ) {
     if (!sAudioEngine) {
         sAudioEngine = new AudioEngine();
+        if (sAudioEngine->init(sampleRate, channelCount)) return JNI_TRUE;
+        delete sAudioEngine;
+        sAudioEngine = nullptr;
+        return JNI_FALSE;
     }
-    return sAudioEngine->init(sampleRate, channelCount) ? JNI_TRUE : JNI_FALSE;
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
@@ -26,7 +53,6 @@ Java_com_splislices_app_audio_NativeAudioEngine_nativeRelease(
     jobject thiz
 ) {
     if (sAudioEngine) {
-        sAudioEngine->release();
         delete sAudioEngine;
         sAudioEngine = nullptr;
     }

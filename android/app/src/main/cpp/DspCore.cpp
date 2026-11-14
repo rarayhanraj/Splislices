@@ -1,6 +1,7 @@
 #include "DspCore.h"
 #include <android/log.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 #define LOG_TAG "SplislicesDspCore"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -43,6 +44,8 @@ void DspCore::init(int32_t sampleRate, int32_t channelCount) {
 
 void DspCore::reset() {
     mSoundTouch.clear();
+    mMetronome.clear();
+    mFlushed = false;
     mCurrentMasterSourceFrame.store(0, std::memory_order_release);
     mPendingSeekFrame.store(-1, std::memory_order_relaxed);
     mFadeState.store(FadeState::None, std::memory_order_release);
@@ -67,6 +70,13 @@ bool DspCore::loadStemMmap(int32_t index, const std::string& rawPcmPath, int64_t
     }
 
     size_t fileSize = totalFrames * mChannelCount * sizeof(float);
+    struct stat info {};
+    if (totalFrames <= 0 || fstat(fd, &info) != 0 || info.st_size < 0 ||
+        static_cast<uint64_t>(info.st_size) != fileSize) {
+        LOGE("Invalid PCM cache size: %s", rawPcmPath.c_str());
+        close(fd);
+        return false;
+    }
     void* map = mmap(nullptr, fileSize, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         LOGE("Failed to mmap PCM file: %s (errno=%d)", rawPcmPath.c_str(), errno);
@@ -102,6 +112,8 @@ void DspCore::clearStems() {
     mMaxTotalFrames.store(0, std::memory_order_release);
     mCurrentMasterSourceFrame.store(0, std::memory_order_release);
     mSoundTouch.clear();
+    mMetronome.clear();
+    mFlushed = false;
 }
 
 void DspCore::setStemVolume(int32_t index, float volume) {
@@ -188,6 +200,8 @@ int32_t DspCore::renderChunk(float* outBuffer, int32_t maxFramesToProduce) {
             s.currentFrame.store(seekTarget, std::memory_order_release);
         }
         mSoundTouch.clear();
+        mMetronome.clear();
+        mFlushed = false;
 
         // Switch to FadeIn immediately from the seek target
         mFadeState.store(FadeState::FadeIn, std::memory_order_release);
@@ -227,8 +241,14 @@ int32_t DspCore::renderChunk(float* outBuffer, int32_t maxFramesToProduce) {
         prefetchUpcomingPages(curPos, mSampleRate * 4);
     }
 
+    auto receive = [this](float* output, int frames) {
+        const int got = static_cast<int>(mSoundTouch.receiveSamples(output, frames));
+        mMetronome.mix(output, got, mChannelCount, mSampleRate);
+        return got;
+    };
+
     // First pull any already-available samples in SoundTouch
-    int32_t produced = static_cast<int32_t>(mSoundTouch.receiveSamples(outBuffer, maxFramesToProduce));
+    int32_t produced = receive(outBuffer, maxFramesToProduce);
     if (produced >= maxFramesToProduce) {
         return produced;
     }
@@ -245,8 +265,8 @@ int32_t DspCore::renderChunk(float* outBuffer, int32_t maxFramesToProduce) {
         int64_t srcPos = mCurrentMasterSourceFrame.load(std::memory_order_relaxed);
 
         const bool loopOn = mLoopEnabled.load(std::memory_order_relaxed);
-        const int64_t loopStart = mLoopStartFrame.load(std::memory_order_relaxed);
-        const int64_t loopEnd = mLoopEndFrame.load(std::memory_order_relaxed);
+        const int64_t loopStart = std::min(maxTotal, mLoopStartFrame.load(std::memory_order_relaxed));
+        const int64_t loopEnd = std::min(maxTotal, mLoopEndFrame.load(std::memory_order_relaxed));
 
         if (srcPos >= maxTotal) {
             if (loopOn && loopEnd > loopStart) {
@@ -254,11 +274,14 @@ int32_t DspCore::renderChunk(float* outBuffer, int32_t maxFramesToProduce) {
                 mCurrentMasterSourceFrame.store(loopStart, std::memory_order_release);
             } else {
                 // End of track: flush SoundTouch remaining samples
-                mSoundTouch.flush();
-                int32_t rem = static_cast<int32_t>(mSoundTouch.receiveSamples(
+                if (!mFlushed) {
+                    mSoundTouch.flush();
+                    mFlushed = true;
+                }
+                int32_t rem = receive(
                     outBuffer + produced * mChannelCount,
                     maxFramesToProduce - produced
-                ));
+                );
                 produced += rem;
                 break;
             }
@@ -385,14 +408,15 @@ int32_t DspCore::renderChunk(float* outBuffer, int32_t maxFramesToProduce) {
         mCurrentMasterSourceFrame.store(srcPos + framesToMix, std::memory_order_release);
 
         // Feed SoundTouch
+        mMetronome.submit(srcPos, framesToMix, mAppliedTempo);
         mSoundTouch.putSamples(mMixBuffer.data(), framesToMix);
 
         // Receive output
         int32_t needed = maxFramesToProduce - produced;
-        int32_t got = static_cast<int32_t>(mSoundTouch.receiveSamples(
+        int32_t got = receive(
             outBuffer + produced * mChannelCount,
             needed
-        ));
+        );
         produced += got;
 
         if (got == 0 && framesToMix < CHUNK_SIZE) {

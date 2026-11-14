@@ -2,7 +2,11 @@
 
 Modul aplikasi Android Splislices: Pemutar multi-stem mandiri dengan kontrol volume independen per stem, penyesuaian tempo, transpose pitch real-time, dan A-B loop bebas klik.
 
-Pada Gerbang 4-1, buka Library → + → Choose file untuk mengimpor paket 1.0.0 atau 1.1.0. Paket masuk Library setelah berkas tervalidasi dan stem berhasil didekode. Paket yang sudah tersimpan ditolak saat diimpor ulang. Tekan lama judul Library pada build debug untuk menampilkan antrean demo. Ketuk lagu untuk membuka pemutar uji. Pemutar final dan editor menyusul pada Gerbang 4-2 dan 4-3.
+Buka Library → + → Choose file untuk mengimpor paket 1.0.0 atau 1.1.0. Paket masuk Library setelah berkas tervalidasi dan stem berhasil didekode. Paket yang sudah tersimpan ditolak saat diimpor ulang. Tekan lama judul Library pada build debug untuk menampilkan antrean demo.
+
+Ketuk lagu untuk membuka Player. Tombol bawah membuka metronome, mengatur Loop A-B, dan menampilkan atau menyembunyikan lirik. Song options berisi editor chord/lirik, format dan mode chord, capo, transpose, dan reset. Ketuk lama judul lagu pada build debug untuk membuka diagnostik dan menyalin log.
+
+Di File Info, ketuk judul atau artis untuk rename. Gunakan **Import version** untuk memasang paket lain sebagai versi lagu yang sama. Ketuk versi untuk mengaktifkannya. Edit chord dan lirik mengikuti versi aktif. Audio asli hanya bisa dibagikan jika sudah tersimpan secara lokal.
 
 ## Arsitektur
 

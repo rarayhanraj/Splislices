@@ -37,7 +37,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("splislices.worker")
-WORKER_VERSION = "1.1.1"
+WORKER_VERSION = "1.2.1"
 
 # Worker Timing Constants (PRD Section 8)
 HEARTBEAT_INTERVAL_SEC = 30.0
@@ -233,7 +233,6 @@ class SplislicesWorker:
                 # 3. Run Standalone Pipeline
                 options = {
                     "song_id": job_id,
-                    "title": Path(filename).stem.replace("_", " ").title(),
                     "model": model,
                     "language": language,
                     "output_dir": work_path,

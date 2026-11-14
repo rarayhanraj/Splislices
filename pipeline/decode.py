@@ -21,6 +21,28 @@ class AudioInfo:
     format_name: str
 
 
+def read_audio_tags(file_path: Path) -> dict[str, str]:
+    """Read embedded title and artist before converting the source to WAV."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "format_tags:stream_tags", "-of", "json", str(file_path)],
+            capture_output=True, text=True, check=True, timeout=15,
+        )
+        metadata = json.loads(result.stdout)
+        tags = {}
+        for container in [*metadata.get("streams", []), metadata.get("format", {})]:
+            for key, value in container.get("tags", {}).items():
+                name = key.casefold()
+                if name in ("title", "artist") and isinstance(value, str) and value.strip():
+                    parts = [part.strip() for part in value.split(",")]
+                    tags[name] = parts[0] if all(part == parts[0] for part in parts) else value.strip()
+        return tags
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        logger.warning("Could not read source tags: %s", error)
+        return {}
+
+
 def get_audio_info(file_path: Path) -> AudioInfo:
     """Retrieve audio metadata using ffprobe."""
     cmd = [

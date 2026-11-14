@@ -4,11 +4,18 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Crossfade
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -43,6 +50,9 @@ import androidx.compose.ui.unit.sp
 import com.splislices.app.BuildConfig
 import com.splislices.app.R
 import com.splislices.app.audio.AudioPlayerManager
+import com.splislices.app.audio.SongTimeline
+import com.splislices.app.audio.SongEdits
+import com.splislices.app.library.InstalledVersion
 import com.splislices.app.library.LibraryViewModel
 import com.splislices.app.library.SongSort
 import com.splislices.app.package_loader.StemPackage
@@ -52,11 +62,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val canvas = Color(0xff131315)
-private val panel = Color(0xff1b1b1d)
-private val secondary = Color(0xffc4c7c8)
-private val muted = Color(0xff8e9192)
-private val border = Color(0xff353437)
+internal val canvas = Color(0xff131315)
+internal val panel = Color(0xff1b1b1d)
+internal val secondary = Color(0xffc4c7c8)
+internal val muted = Color(0xff8e9192)
+internal val border = Color(0xff353437)
 private val error = Color(0xffffb4ab)
 private val inter = FontFamily(Font(R.font.inter))
 
@@ -117,9 +127,14 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     var demo by remember { mutableStateOf(emptyList<QueueRow>()) }
     var demoEnabled by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<QueueRow?>(null) }
+    val importProgress = remember { kotlinx.coroutines.flow.MutableStateFlow<Int?>(null) }
+    val importingPercent by importProgress.collectAsState()
+    val loadingPercent by player.loadProgress.collectAsState()
     var file by remember { mutableStateOf<AudioFile?>(null) }
-    var playing by remember { mutableStateOf(false) }
-    var info by remember { mutableStateOf<StemPackage?>(null) }
+    var playerSong by remember { mutableStateOf<PlayerSong?>(null) }
+    var opening by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf<String?>(null) }
+    var editor by remember { mutableStateOf<EditorKind?>(null) }
     var demoInfo by remember { mutableStateOf<QueueRow?>(null) }
 
     fun notify(@StringRes message: Int) { scope.launch { snack.showSnackbar(context.getString(message)) } }
@@ -132,7 +147,26 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
             }
         }
     }
-    fun inspect(id: String) = action { sheet = null; info = library.open(id) }
+    fun inspect(id: String) { sheet = null; info = id }
+    suspend fun openPlayer(id: String) {
+        val version = library.open(id)
+        val pkg = version.pkg
+        val timeline = withContext(Dispatchers.IO) { SongTimeline.read(pkg) }
+        val settings = library.playerSettings(id)
+        player.loadPackage(pkg, timeline)
+        player.applySettings(settings, isOriginalVersion = version.row.id == id)
+        playerSong = PlayerSong(id, version.row.id, pkg, timeline, SongEdits.decode(version.row.edits), settings)
+    }
+    fun closeInfo() {
+        val id = info
+        if (id != null && playerSong?.songId == id) action {
+            val latest = library.open(id)
+            val current = playerSong
+            if (current != null && current.versionId != latest.row.id) openPlayer(id)
+            else if (current != null) current.packageInfo = latest.pkg
+            info = null
+        } else info = null
+    }
     fun cancel(row: QueueRow) { demo = demo.filterNot { it.id == row.id }; sheet = null }
 
     LaunchedEffect(library) { action { library.refresh() } }
@@ -143,7 +177,8 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                 context.contentResolver.getType(uri) in listOf("application/zip", "application/x-zip-compressed")) {
                 sheet = null
                 pending = QueueRow("import", metadata.name, "", QueueState.Importing)
-                try { library.importPackage(uri) } finally { pending = null }
+                try { library.importPackage(uri, onProgress = { importProgress.value = it }) }
+                finally { pending = null; importProgress.value = null }
             } else {
                 file = metadata
                 sheet = Sheet.Add
@@ -164,21 +199,41 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
             bodySmall = androidx.compose.ui.text.TextStyle(fontFamily = inter, fontSize = 12.sp, lineHeight = 16.sp)
         )
     ) {
-        Surface(Modifier.fillMaxSize()) {
-            BackHandler(playing || info != null || demoInfo != null || searching) {
+        val screen = when {
+            playerSong != null && editor != null -> editor
+            info != null -> info
+            playerSong != null -> playerSong?.versionId
+            demoInfo != null -> demoInfo?.id
+            else -> null
+        }
+        val screenOpacity = remember { Animatable(1f) }
+        LaunchedEffect(screen) {
+            screenOpacity.snapTo(.66f)
+            screenOpacity.animateTo(1f, tween(190))
+        }
+        Surface(Modifier.fillMaxSize().alpha(screenOpacity.value)) {
+            BackHandler(info != null || demoInfo != null || searching) {
                 when {
-                    info != null || demoInfo != null -> { info = null; demoInfo = null }
-                    playing -> { player.pause(); playing = false }
+                    info != null -> closeInfo()
+                    demoInfo != null -> demoInfo = null
                     else -> { searching = false; query = "" }
                 }
             }
-            if (playing) {
-                Column(Modifier.systemBarsPadding()) {
-                    TextButton(onClick = { player.pause(); playing = false }) { Text(stringResource(R.string.back_library)) }
-                    TestPlayerScreen(player, emptyList(), onPickZipRequested = { player.pause(); playing = false; file = null; sheet = Sheet.Add })
-                }
-            } else if (info != null || demoInfo != null) {
-                TrackInfo(info, demoInfo) { info = null; demoInfo = null }
+            val activeSong = playerSong
+            val activeEditor = editor
+            val infoId = info
+            if (activeSong != null && activeEditor != null) {
+                SongEditor(activeEditor, activeSong, player, library) { editor = null }
+            } else if (infoId != null) {
+                SongFileInfo(infoId, library, player, onClose = ::closeInfo)
+            } else if (activeSong != null) {
+                PlayerScreen(activeSong, player, library,
+                    onClose = { player.unload(); playerSong = null },
+                    onFileInfo = { player.pause(); info = activeSong.songId },
+                    onEdit = { editor = it }
+                )
+            } else if (demoInfo != null) {
+                TrackInfo(null, demoInfo) { demoInfo = null }
             } else {
                 val visible = sort.apply(songs.filter {
                     it.title.contains(query.trim(), true) || it.artist.contains(query.trim(), true)
@@ -192,10 +247,10 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                 Scaffold(
                     containerColor = canvas, snackbarHost = { SnackbarHost(snack) },
                     topBar = {
-                        Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp)) {
+                        Column(Modifier.statusBarsPadding().padding(start = 16.dp, end = 16.dp, top = 8.dp)) {
                             Box(Modifier.fillMaxWidth().height(56.dp)) {
                                 Text(
-                                    stringResource(R.string.library), fontWeight = FontWeight.Bold,
+                                    stringResource(R.string.library), fontSize = 23.sp, fontWeight = FontWeight.Bold,
                                     modifier = Modifier.align(Alignment.CenterStart).combinedClickable(
                                         onClick = {},
                                         onLongClick = if (BuildConfig.DEBUG) {
@@ -221,10 +276,23 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                                     }
                                 }
                                 IconButton(onClick = { searching = !searching; if (!searching) query = "" }, modifier = Modifier.align(Alignment.CenterEnd)) {
-                                    Glyph(if (searching) R.drawable.fig_cancel else R.drawable.fig_search, stringResource(if (searching) R.string.close else R.string.search))
+                                    Crossfade(searching, label = "search icon") { open ->
+                                        Glyph(if (open) R.drawable.fig_cancel else R.drawable.fig_search,
+                                            stringResource(if (open) R.string.close else R.string.search), size = 19.dp)
+                                    }
                                 }
                             }
-                            if (searching) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text(stringResource(R.string.search_tracks)) })
+                            AnimatedVisibility(searching) {
+                                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text(stringResource(R.string.search_tracks)) })
+                            }
+                            if (opening) {
+                                val progress = loadingPercent
+                                if (progress == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                else {
+                                    Text(stringResource(R.string.preparing_audio_percent, progress), style = MaterialTheme.typography.bodySmall)
+                                    LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                                }
+                            }
                         }
                     },
                     bottomBar = { LibraryNav() },
@@ -256,7 +324,11 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             item { Section(stringResource(R.string.queue_count, queue.size)) }
                             items(queue, key = { it.id }) { row ->
                                 TrackRow(
-                                    row.title, row.artist, queueLabel(row.state), row.cover, row.state,
+                                    row.title, row.artist,
+                                    if (row.state == QueueState.Importing && importingPercent != null)
+                                        stringResource(R.string.preparing_audio_percent, importingPercent ?: 0)
+                                    else queueLabel(row.state),
+                                    row.cover, row.state,
                                     onOpen = null, onMenu = if (row.state != QueueState.Importing) { { sheet = Sheet.QueueActions(row) } } else null,
                                     onCancel = { cancel(row) }, modifier = Modifier.animateItem()
                                 )
@@ -267,7 +339,16 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             items(visible, key = { it.id }) { song ->
                                 TrackRow(
                                     song.title, listOf(song.artist, song.album).filter(String::isNotBlank).joinToString(" • "),
-                                    onOpen = { action { val pkg = library.open(song.id); playing = true; player.loadPackage(pkg) } },
+                                    onOpen = {
+                                        if (!opening) {
+                                            opening = true
+                                            action {
+                                                try {
+                                                    openPlayer(song.id)
+                                                } finally { opening = false }
+                                            }
+                                        }
+                                    },
                                     onMenu = { sheet = Sheet.TrackActions(song.id, song.title) },
                                     modifier = Modifier.animateItem()
                                 )
@@ -294,7 +375,9 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                 onDismissRequest = { sheet = null }, containerColor = panel,
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+                val actions = activeSheet is Sheet.TrackActions || activeSheet is Sheet.QueueActions
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = if (actions) 0.dp else 16.dp).padding(bottom = 24.dp)) {
                     when (activeSheet) {
                         Sheet.Add -> AddSong(file, ::choose, { sheet = null }, { sheet = null; notify(R.string.processing_unavailable) })
                         Sheet.Sort -> {
@@ -324,21 +407,21 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             }
                         }
                         is Sheet.TrackActions -> {
-                            SheetTitle(activeSheet.title) { sheet = null }
-                            TextButton(onClick = { inspect(activeSheet.id) }) { Text(stringResource(R.string.file_info)) }
-                            TextButton(onClick = { sheet = Sheet.Remove(activeSheet.id) }) { Text(stringResource(R.string.remove)) }
+                            Box(Modifier.padding(horizontal = 16.dp)) { SheetTitle(activeSheet.title) { sheet = null } }
+                            TrackAction(stringResource(R.string.file_info)) { inspect(activeSheet.id) }
+                            TrackAction(stringResource(R.string.remove)) { sheet = Sheet.Remove(activeSheet.id) }
                         }
                         is Sheet.QueueActions -> {
-                            SheetTitle(activeSheet.row.title) { sheet = null }
+                            Box(Modifier.padding(horizontal = 16.dp)) { SheetTitle(activeSheet.row.title) { sheet = null } }
                             if (activeSheet.row.state is QueueState.Failed) {
-                                TextButton(onClick = {
+                                TrackAction(stringResource(R.string.retry)) {
                                     demo = demo.map { if (it.id == activeSheet.row.id) it.copy(state = QueueState.Queued) else it }
                                     sheet = null
-                                }) { Text(stringResource(R.string.retry)) }
+                                }
                             } else {
-                                TextButton(onClick = { cancel(activeSheet.row) }) { Text(stringResource(R.string.cancel)) }
+                                TrackAction(stringResource(R.string.cancel)) { cancel(activeSheet.row) }
                             }
-                            TextButton(onClick = { demoInfo = activeSheet.row; sheet = null }) { Text(stringResource(R.string.file_info)) }
+                            TrackAction(stringResource(R.string.file_info)) { demoInfo = activeSheet.row; sheet = null }
                         }
                         is Sheet.Remove -> {
                             SheetTitle(stringResource(R.string.remove_question)) { sheet = null }
@@ -355,8 +438,8 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     }
 }
 
-@Composable private fun Glyph(@DrawableRes icon: Int, description: String? = null, tint: Color? = null) {
-    Image(painterResource(icon), description, colorFilter = tint?.let { ColorFilter.tint(it) })
+@Composable private fun Glyph(@DrawableRes icon: Int, description: String? = null, tint: Color? = null, size: androidx.compose.ui.unit.Dp? = null) {
+    Image(painterResource(icon), description, modifier = if (size == null) Modifier else Modifier.size(size), colorFilter = tint?.let { ColorFilter.tint(it) })
 }
 
 @Composable private fun WorkerLight(state: Worker) {
@@ -386,11 +469,18 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     ) {
         listOf(R.drawable.fig_library to R.string.library, R.drawable.fig_tuner to R.string.tuner, R.drawable.fig_settings to R.string.settings)
             .forEachIndexed { index, (icon, label) ->
-                Column(Modifier.alpha(if (index == 0) 1f else .45f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Glyph(icon)
+                Column(Modifier.alpha(if (index == 0) 1f else .74f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Glyph(icon, size = 21.dp)
                     Text(stringResource(label), fontSize = 12.sp)
                 }
             }
+    }
+}
+
+@Composable private fun TrackAction(label: String, onClick: () -> Unit) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+        .clickable(onClick = onClick).padding(horizontal = 24.dp), contentAlignment = Alignment.CenterStart) {
+        Text(label)
     }
 }
 
@@ -466,59 +556,73 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
 
 @Composable private fun AddSong(file: AudioFile?, choose: () -> Unit, close: () -> Unit, proceed: () -> Unit) {
     SheetTitle(stringResource(R.string.add_song), close)
-    if (file == null) {
-        Button(onClick = choose, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 24.dp).height(56.dp), shape = RoundedCornerShape(12.dp)) {
-            Glyph(R.drawable.fig_choose, tint = canvas); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.choose_file), fontWeight = FontWeight.SemiBold)
-        }
-        Box(Modifier.fillMaxWidth().padding(bottom = 16.dp), contentAlignment = Alignment.Center) {
-            Text(stringResource(R.string.audio_formats), color = muted, style = MaterialTheme.typography.bodySmall)
-        }
-    } else {
-        val models = listOf(R.string.model_high, R.string.model_medium, R.string.model_four)
-        val languages = listOf(R.string.auto, R.string.en, R.string.id)
-        var model by remember { mutableIntStateOf(0) }
-        var language by remember { mutableIntStateOf(0) }
-        var expanded by remember { mutableStateOf(false) }
-        val card = RoundedCornerShape(12.dp)
-        Row(Modifier.fillMaxWidth().border(1.dp, border, card).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Glyph(R.drawable.fig_choose)
-            Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(listOfNotNull(file.millis?.let { duration(it) }, file.format, file.bytes?.let { android.text.format.Formatter.formatShortFileSize(LocalContext.current, it) }).joinToString(" • "), fontSize = 12.sp, color = secondary)
-            }
-            TextButton(onClick = choose) { Text(stringResource(R.string.change_file)) }
-        }
-        Section(stringResource(R.string.separation_model))
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val menuWidth = maxWidth
-            Row(Modifier.fillMaxWidth().clip(card).border(1.dp, border, card).clickable { expanded = true }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(models[model]))
-                    Text(stringResource(if (model == 2) R.string.stems_four else R.string.stems_six), color = secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    AnimatedContent(file, label = "add song step") { selectedFile ->
+        Column {
+            if (selectedFile == null) {
+                Button(onClick = choose, modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 24.dp).height(56.dp), shape = RoundedCornerShape(12.dp)) {
+                    Glyph(R.drawable.fig_choose, tint = canvas); Spacer(Modifier.width(6.dp)); Text(stringResource(R.string.choose_file), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Glyph(R.drawable.fig_chevron)
-            }
-            DropdownMenu(expanded, onDismissRequest = { expanded = false }, modifier = Modifier.width(menuWidth)) {
-                models.forEachIndexed { index, label ->
-                    DropdownMenuItem(
-                        text = { Column { Text(stringResource(label)); Text(stringResource(if (index == 2) R.string.stems_four else R.string.stems_six), style = MaterialTheme.typography.bodySmall) } },
-                        onClick = { model = index; expanded = false }
-                    )
+                Box(Modifier.fillMaxWidth().padding(bottom = 16.dp), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.audio_formats), color = muted, style = MaterialTheme.typography.bodySmall)
+                }
+            } else {
+                val models = listOf(R.string.model_high, R.string.model_medium, R.string.model_four)
+                val languages = listOf(R.string.auto, R.string.en, R.string.id)
+                var model by remember { mutableIntStateOf(0) }
+                var language by remember { mutableIntStateOf(0) }
+                var expanded by remember { mutableStateOf(false) }
+                val card = RoundedCornerShape(12.dp)
+                val cardColor = Color(0xff303034)
+                Row(Modifier.fillMaxWidth().clip(card).background(cardColor).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Glyph(R.drawable.fig_choose)
+                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        Text(selectedFile.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(listOfNotNull(selectedFile.millis?.let { duration(it) }, selectedFile.format, selectedFile.bytes?.let { android.text.format.Formatter.formatShortFileSize(LocalContext.current, it) }).joinToString(" • "), fontSize = 12.sp, color = secondary)
+                    }
+                    TextButton(onClick = choose) { Text(stringResource(R.string.change_file)) }
+                }
+                Section(stringResource(R.string.separation_model))
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val menuWidth = maxWidth
+                    Row(Modifier.fillMaxWidth().clip(card).background(cardColor).clickable { expanded = true }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(models[model]))
+                            Text(stringResource(if (model == 2) R.string.stems_four else R.string.stems_six), color = secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Glyph(R.drawable.fig_chevron)
+                    }
+                    DropdownMenu(expanded, onDismissRequest = { expanded = false }, modifier = Modifier.width(menuWidth), containerColor = Color(0xff38383d)) {
+                        models.forEachIndexed { index, label ->
+                            DropdownMenuItem(
+                                text = { Column { Text(stringResource(label)); Text(stringResource(if (index == 2) R.string.stems_four else R.string.stems_six), style = MaterialTheme.typography.bodySmall) } },
+                                onClick = { model = index; expanded = false }
+                            )
+                        }
+                    }
+                }
+                Section(stringResource(R.string.lyrics_language))
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    val spacing = 5.dp
+                    val optionWidth = (maxWidth - spacing * 2) / languages.size
+                    val pill = RoundedCornerShape(8.dp)
+                    val position by animateDpAsState((optionWidth + spacing) * language, tween(200), label = "language selection")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                        repeat(languages.size) { Box(Modifier.weight(1f).height(48.dp).background(cardColor, pill)) }
+                    }
+                    Box(Modifier.offset(x = position).width(optionWidth).height(48.dp).background(Color.White, pill))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                        languages.forEachIndexed { index, lang ->
+                            val foreground by animateColorAsState(if (index == language) canvas else secondary, label = "language text")
+                            Box(Modifier.weight(1f).height(48.dp).clip(pill).clickable { language = index },
+                                contentAlignment = Alignment.Center) { Text(stringResource(lang), color = foreground) }
+                        }
+                    }
+                }
+                Button(proceed, Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 24.dp).height(48.dp), shape = card) {
+                    Text(stringResource(R.string.proceed), fontSize = 18.sp)
                 }
             }
         }
-        Section(stringResource(R.string.lyrics_language))
-        Row(Modifier.fillMaxWidth().clip(card).background(canvas).padding(4.dp)) {
-            languages.forEachIndexed { index, lang ->
-                val selected = index == language
-                Box(
-                    Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
-                        .background(if (selected) Color.White else canvas).clickable { language = index },
-                    contentAlignment = Alignment.Center
-                ) { Text(stringResource(lang), color = if (selected) canvas else secondary) }
-            }
-        }
-        Button(proceed, Modifier.fillMaxWidth().padding(top = 16.dp).height(48.dp), shape = card) { Text(stringResource(R.string.proceed)) }
     }
 }
 

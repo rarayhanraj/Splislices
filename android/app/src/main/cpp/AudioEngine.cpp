@@ -12,6 +12,16 @@
 
 namespace splislices {
 
+class AudioEngine::OutputErrorCallback : public oboe::AudioStreamErrorCallback {
+public:
+    void onErrorBeforeClose(oboe::AudioStream*, oboe::Result error) override {
+        failed.store(true, std::memory_order_release);
+        LOGE("Oboe output disconnected: %s", oboe::convertToText(error));
+    }
+
+    std::atomic<bool> failed{false};
+};
+
 AudioEngine::AudioEngine()
     : mRingBuffer(16384) // 8192 stereo frames = ~170ms at 48kHz
 {
@@ -24,16 +34,29 @@ AudioEngine::~AudioEngine() {
 bool AudioEngine::init(int32_t sampleRate, int32_t channelCount) {
     mSampleRate = sampleRate;
     mChannelCount = channelCount;
+    if (!openOutput()) return false;
 
+    mDspCore.init(mSampleRate, mChannelCount);
+    mRingBuffer.clear();
+    resetPlaybackDiagnostics();
+
+    mProducerRunning.store(true, std::memory_order_release);
+    mProducerThread = std::thread(&AudioEngine::producerLoop, this);
+    return true;
+}
+
+bool AudioEngine::openOutput() {
     oboe::AudioStreamBuilder builder;
+    auto errorCallback = std::make_shared<OutputErrorCallback>();
     builder.setDirection(oboe::Direction::Output)
            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
            ->setSharingMode(oboe::SharingMode::Shared)
            ->setFormat(oboe::AudioFormat::Float)
            ->setChannelCount(mChannelCount)
            ->setSampleRate(mSampleRate)
+           ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
            ->setDataCallback(this)
-           ->setErrorCallback(this);
+           ->setErrorCallback(errorCallback);
 
     oboe::Result result = builder.openStream(mStream);
     if (result != oboe::Result::OK) {
@@ -41,8 +64,12 @@ bool AudioEngine::init(int32_t sampleRate, int32_t channelCount) {
         return false;
     }
 
-    int32_t actualSampleRate = mStream->getSampleRate();
-    mSampleRate = actualSampleRate;
+    if (mStream->getSampleRate() != mSampleRate || mStream->getChannelCount() != mChannelCount) {
+        LOGE("Output format differs from the loaded PCM format");
+        closeOutput();
+        return false;
+    }
+    mOutputError = std::move(errorCallback);
 
     // Use optimal buffer size (4 x burst size for high resilience against OS jitter)
     int32_t burstSize = mStream->getFramesPerBurst();
@@ -54,15 +81,15 @@ bool AudioEngine::init(int32_t sampleRate, int32_t channelCount) {
          mStream->getSampleRate(), mStream->getChannelCount(),
          burstSize, mStream->getBufferSizeInFrames(), (int)mStream->getPerformanceMode());
 
-    mDspCore.init(mSampleRate, mChannelCount);
-    mRingBuffer.clear();
-    resetPlaybackDiagnostics();
-
-    // Start background producer thread
-    mProducerRunning.store(true, std::memory_order_release);
-    mProducerThread = std::thread(&AudioEngine::producerLoop, this);
-
     return true;
+}
+
+void AudioEngine::closeOutput() {
+    if (mStream && mStream->getState() != oboe::StreamState::Closed) {
+        mStream->close();
+    }
+    mStream.reset();
+    mOutputError.reset();
 }
 
 void AudioEngine::release() {
@@ -74,11 +101,7 @@ void AudioEngine::release() {
         mProducerThread.join();
     }
 
-    if (mStream) {
-        mStream->stop();
-        mStream->close();
-        mStream.reset();
-    }
+    closeOutput();
 
     mDspCore.clearStems();
     mRingBuffer.clear();
@@ -104,46 +127,73 @@ void AudioEngine::resetPlaybackDiagnostics() {
 }
 
 bool AudioEngine::start() {
-    if (!mStream) return false;
-    if (mIsPlaying.load(std::memory_order_relaxed)) return true;
+    if (isPlaying()) return true;
+    mIsPlaying.store(false, std::memory_order_release);
+    if (mStream && (mOutputError->failed.load(std::memory_order_acquire) ||
+            mStream->getState() == oboe::StreamState::Disconnected ||
+            mStream->getState() == oboe::StreamState::Closed)) {
+        closeOutput();
+    }
+    if (!mStream && !openOutput()) return false;
 
     resetPlaybackDiagnostics();
 
     // Pre-fill ring buffer with 3072 frames (~64ms audio) before starting hardware stream
     // to guarantee the first callback never underruns
-    const int32_t PREFILL_FRAMES = 3072;
-    std::vector<float> prefillBuf(PREFILL_FRAMES * mChannelCount);
-    int32_t produced = mDspCore.renderChunk(prefillBuf.data(), PREFILL_FRAMES);
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
+    const int32_t queuedFrames = static_cast<int32_t>(mRingBuffer.availableRead() / mChannelCount);
+    const int32_t prefillFrames = std::max(0, static_cast<int32_t>(PREFILL_THRESHOLD_FRAMES) - queuedFrames);
+    std::vector<float> prefillBuf(prefillFrames * mChannelCount);
+    mDrained.store(false, std::memory_order_relaxed);
+    const int32_t produced = prefillFrames > 0 ? mDspCore.renderChunk(prefillBuf.data(), prefillFrames) : 0;
     if (produced > 0) {
         mRingBuffer.write(prefillBuf.data(), produced * mChannelCount);
     }
+    if (produced < prefillFrames && mDspCore.isFinished()) {
+        mEndOfStream.store(true, std::memory_order_release);
+    }
 
-    oboe::Result result = mStream->requestStart();
+    // Keep queued PCM and the DSP cursor when replacing only the hardware output.
+    mIsPlaying.store(true, std::memory_order_release);
+    auto result = mStream->requestStart();
+    if (result == oboe::Result::ErrorDisconnected || result == oboe::Result::ErrorClosed) {
+        closeOutput();
+        if (openOutput()) result = mStream->requestStart();
+    }
     if (result != oboe::Result::OK) {
+        mIsPlaying.store(false, std::memory_order_release);
         LOGE("Failed to start Oboe stream: %s", oboe::convertToText(result));
         return false;
     }
 
-    mIsPlaying.store(true, std::memory_order_release);
     mWakeCv.notify_all();
     LOGI("AudioEngine started with %d prefilled frames.", produced);
     return true;
 }
 
 void AudioEngine::pause() {
-    if (!mStream) return;
     mIsPlaying.store(false, std::memory_order_release);
-    mStream->requestPause();
+    if (mStream && !mOutputError->failed.load(std::memory_order_acquire)) mStream->requestPause();
     LOGI("AudioEngine paused.");
+}
+
+bool AudioEngine::isPlaying() const {
+    return mIsPlaying.load(std::memory_order_acquire) &&
+        mOutputError && !mOutputError->failed.load(std::memory_order_acquire);
 }
 
 void AudioEngine::seekTo(int64_t frame) {
     // 1. Enter intentional rebuffering state: consumer will output silence
     // and WILL NOT count underruns during the transition!
-    mIsRebuffering.store(true, std::memory_order_release);
-
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
+    mDrained.store(false, std::memory_order_relaxed);
+    mEndOfStream.store(false, std::memory_order_release);
     mDspCore.seekTo(frame);
-    mRingBuffer.clear(); // Flushes stale audio from ring buffer
+    {
+        std::lock_guard<std::mutex> readLock(mRingReadMutex);
+        mIsRebuffering.store(true, std::memory_order_release);
+        mRingBuffer.clear();
+    }
 
     mWakeCv.notify_all();
     LOGI("AudioEngine seekTo: %lld (rebuffering activated)", (long long)frame);
@@ -162,11 +212,14 @@ void AudioEngine::recordUiCommand(const char* cmd) {
 }
 
 bool AudioEngine::loadStemMmap(int32_t index, const std::string& rawPcmPath, int64_t totalFrames) {
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
     return mDspCore.loadStemMmap(index, rawPcmPath, totalFrames);
 }
 
 void AudioEngine::clearStems() {
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
     mDspCore.clearStems();
+    std::lock_guard<std::mutex> readLock(mRingReadMutex);
     mRingBuffer.clear();
 }
 
@@ -201,12 +254,23 @@ void AudioEngine::setTranspose(float semiTones) {
 }
 
 void AudioEngine::setLoop(int64_t startFrame, int64_t endFrame, bool enabled) {
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
     mDspCore.setLoop(startFrame, endFrame, enabled);
     mWakeCv.notify_all();
 }
 
+void AudioEngine::setBeats(std::vector<int64_t> beats) {
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
+    mDspCore.setBeats(std::move(beats));
+}
+
+void AudioEngine::configureMetronome(bool enabled, float volume, int subdivision) {
+    mDspCore.configureMetronome(enabled, volume, subdivision);
+}
+
 int64_t AudioEngine::getCurrentSourceFrame() const {
-    return mDspCore.getCurrentSourceFrame();
+    const auto rendered = mDspCore.getRenderedSourceFrame();
+    return rendered >= 0 ? rendered : mDspCore.getCurrentSourceFrame();
 }
 
 int64_t AudioEngine::getTotalFrames() const {
@@ -218,7 +282,7 @@ int32_t AudioEngine::getStreamSampleRate() const {
 }
 
 double AudioEngine::getOutputLatencyMillis() {
-    if (!mStream) return -1.0;
+    if (!mStream || mOutputError->failed.load(std::memory_order_acquire)) return -1.0;
     auto res = mStream->calculateLatencyMillis();
     if (res && res.value() > 0.0) {
         return res.value();
@@ -292,6 +356,7 @@ int64_t AudioEngine::getCallbacksOverBudget() const {
 }
 
 double AudioEngine::getStemDriftMs() const {
+    std::lock_guard<std::mutex> renderLock(mRenderMutex);
     return mDspCore.getStemDriftMs();
 }
 
@@ -361,6 +426,8 @@ void AudioEngine::producerLoop() {
         size_t chunkSamples = static_cast<size_t>(PRODUCER_CHUNK * mChannelCount);
 
         if (availableFrames < TARGET_RING_BUFFER_FRAMES && freeSamples >= chunkSamples) {
+            std::unique_lock<std::mutex> renderLock(mRenderMutex, std::try_to_lock);
+            if (!renderLock || !mIsPlaying.load(std::memory_order_acquire)) continue;
             auto start = std::chrono::steady_clock::now();
             int32_t produced = mDspCore.renderChunk(chunkBuf.data(), PRODUCER_CHUNK);
             auto end = std::chrono::steady_clock::now();
@@ -374,6 +441,9 @@ void AudioEngine::producerLoop() {
 
             if (produced > 0) {
                 mRingBuffer.write(chunkBuf.data(), produced * mChannelCount);
+            }
+            if (produced < PRODUCER_CHUNK && mDspCore.isFinished()) {
+                mEndOfStream.store(true, std::memory_order_release);
             }
 
             // Track min ring buffer fill level
@@ -400,13 +470,23 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     auto start = std::chrono::steady_clock::now();
     float* output = static_cast<float*>(audioData);
     size_t samplesNeeded = static_cast<size_t>(numFrames * mChannelCount);
+    if (!mIsPlaying.load(std::memory_order_acquire)) {
+        std::fill(output, output + samplesNeeded, 0.0f);
+        return oboe::DataCallbackResult::Continue;
+    }
 
+    // A callback must not overwrite the read cursor after a seek flush.
+    std::unique_lock<std::mutex> readLock(mRingReadMutex, std::try_to_lock);
+    if (!readLock) {
+        std::fill(output, output + samplesNeeded, 0.0f);
+        return oboe::DataCallbackResult::Continue;
+    }
     // Intentional rebuffering state (e.g. after seek or initial start):
     // Output silence until buffer reaches prefill threshold (3072 frames = ~64 ms).
     // NEVER count intentional rebuffering silence as an underrun!
     if (mIsRebuffering.load(std::memory_order_acquire)) {
         size_t availableFrames = mRingBuffer.availableRead() / mChannelCount;
-        if (availableFrames < PREFILL_THRESHOLD_FRAMES) {
+        if (availableFrames < PREFILL_THRESHOLD_FRAMES && !mEndOfStream.load(std::memory_order_acquire)) {
             std::fill(output, output + samplesNeeded, 0.0f);
             return oboe::DataCallbackResult::Continue;
         } else {
@@ -416,10 +496,15 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     }
 
     size_t read = mRingBuffer.read(output, samplesNeeded);
+    readLock.unlock();
 
     if (read < samplesNeeded) {
         // Underflow: zero-fill remaining frames
         std::fill(output + read, output + samplesNeeded, 0.0f);
+        if (mEndOfStream.load(std::memory_order_acquire)) {
+            mDrained.store(true, std::memory_order_relaxed);
+            return oboe::DataCallbackResult::Continue;
+        }
         mTotalUnderruns.fetch_add(1, std::memory_order_relaxed);
         mUnderrunsSincePlay.fetch_add(1, std::memory_order_relaxed);
 
@@ -461,10 +546,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     }
 
     return oboe::DataCallbackResult::Continue;
-}
-
-void AudioEngine::onErrorAfterClose(oboe::AudioStream *audioStream, oboe::Result error) {
-    LOGE("Oboe error callback after close: %s", oboe::convertToText(error));
 }
 
 } // namespace splislices

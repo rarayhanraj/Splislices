@@ -20,7 +20,7 @@ struct XRunEvent {
     char lastUiCommand[32] = {0};
 };
 
-class AudioEngine : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
+class AudioEngine : public oboe::AudioStreamDataCallback {
 public:
     AudioEngine();
     virtual ~AudioEngine();
@@ -42,6 +42,9 @@ public:
     void setTempo(float tempoFactor);
     void setTranspose(float semiTones);
     void setLoop(int64_t startFrame, int64_t endFrame, bool enabled);
+    void setBeats(std::vector<int64_t> beats);
+    void configureMetronome(bool enabled, float volume, int subdivision);
+    bool isDrained() const { return mDrained.load(std::memory_order_relaxed); }
 
     void recordUiCommand(const char* cmd);
 
@@ -50,7 +53,7 @@ public:
     int64_t getTotalFrames() const;
     int32_t getSampleRate() const { return mSampleRate; }
     int32_t getStreamSampleRate() const;
-    bool isPlaying() const { return mIsPlaying.load(std::memory_order_relaxed); }
+    bool isPlaying() const;
 
     // Honest Diagnostics
     double getOutputLatencyMillis();
@@ -84,17 +87,22 @@ public:
         int32_t numFrames
     ) override;
 
-    // oboe::AudioStreamErrorCallback
-    void onErrorAfterClose(oboe::AudioStream *audioStream, oboe::Result error) override;
-
 private:
+    class OutputErrorCallback;
+    bool openOutput();
+    void closeOutput();
     void producerLoop();
 
     static constexpr size_t PREFILL_THRESHOLD_FRAMES = 3072; // ~64 ms cushion
     static constexpr size_t TARGET_RING_BUFFER_FRAMES = 3584; // ~74.6 ms target fill (60-80 ms)
 
     std::shared_ptr<oboe::AudioStream> mStream;
+    std::shared_ptr<OutputErrorCallback> mOutputError;
     DspCore mDspCore;
+    mutable std::mutex mRenderMutex;
+    std::mutex mRingReadMutex;
+    std::atomic<bool> mDrained{false};
+    std::atomic<bool> mEndOfStream{false};
     AudioRingBuffer mRingBuffer;
 
     int32_t mSampleRate = 48000;

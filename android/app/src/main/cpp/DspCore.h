@@ -2,6 +2,7 @@
 #define SPLISLICES_DSP_CORE_H
 
 #include <SoundTouch.h>
+#include "Metronome.h"
 #include <atomic>
 #include <vector>
 #include <string>
@@ -121,6 +122,10 @@ public:
     void setTranspose(float semiTones);    // -6.0f to +6.0f
     void seekTo(int64_t frame);
     void setLoop(int64_t startFrame, int64_t endFrame, bool enabled);
+    void setBeats(std::vector<int64_t> beats) { mMetronome.setBeats(std::move(beats)); }
+    void configureMetronome(bool enabled, float volume, int subdivision) {
+        mMetronome.configure(enabled, volume, subdivision);
+    }
 
     // Seek fade lifecycle
     void startSeekFadeOut(int32_t fadeFrames = 384); // ~8ms at 48kHz
@@ -133,6 +138,8 @@ public:
 
     // State queries
     int64_t getCurrentSourceFrame() const { return mCurrentMasterSourceFrame.load(std::memory_order_relaxed); }
+    int64_t getRenderedSourceFrame() const { return mMetronome.outputSourceFrame(); }
+    bool isFinished() const { return mFlushed; }
     int64_t getMaxTotalFrames() const { return mMaxTotalFrames.load(std::memory_order_relaxed); }
     int32_t getSampleRate() const { return mSampleRate; }
     int32_t getChannelCount() const { return mChannelCount; }
@@ -170,8 +177,10 @@ private:
 
     // SoundTouch instance (only accessed by render thread)
     soundtouch::SoundTouch mSoundTouch;
+    Metronome mMetronome;
     float mAppliedTempo = 1.0f;
     float mAppliedTranspose = 0.0f;
+    bool mFlushed = false;
     std::chrono::steady_clock::time_point mLastTempoUpdateTime;
     std::chrono::steady_clock::time_point mLastTransposeUpdateTime;
     int64_t mLastPrefetchedFrame = -1;

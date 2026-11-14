@@ -5,9 +5,17 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 
 ## [Belum dirilis]
 
+- Chord Timeline di Player menampilkan grup empat beat, slot aktif putih, dan simbol istirahat untuk bagian tanpa chord. Strip bergeser saat berganti grup, dan chord yang masih berlangsung ditampilkan lagi di slot pertama grup berikutnya.
+
 ### Ditambah
+- Reset per kotak di editor chord untuk menghapus edit manual.
+- Ikon dan splash SpliSliceS, seek melalui panel lirik, penambahan baris lirik dalam celah, dan editor waktu mulai/selesai dengan Reset.
+- Menu per stem dengan Export nonaktif. Volume awal lagu baru dan metronom 80%.
+- Pengaturan Grid start di Song options untuk menggeser awal grup per lagu dengan tetap memakai timestamp beat yang sama.
+- Editor chord dan lirik dengan edit per versi, serta File Info untuk rename, memilih atau menghapus versi, menyalin path, dan berbagi audio asli jika tersedia.
+- Player offline dengan jalur chord, tiga baris lirik, mixer, Song options, metronome sintetis, dan Loop A-B. Pengaturan mixer, tempo, transpose, capo, dan loop disimpan per lagu.
 - Library Android dengan pencarian, pengurutan tersimpan, Add song, status worker demo, dan impor atomik paket 1.0.0 serta 1.1.0.
-- Paket lagu skema 1.1.0 menyimpan timestamp kata opsional dari Whisper Large-v3-Turbo. Jika hasil awal gagal validasi, pipeline mencoba lagi dalam batas waktu baris yang sama. Validator menerima paket 1.0.0 dan 1.1.0.
+- Paket lagu skema 1.1.0 menyimpan timestamp kata opsional dari Whisper Large-v3-Turbo. Whisper menentukan batas baris dan waktu kata dalam proses yang sama. Validator menerima paket 1.0.0 dan 1.1.0.
 - Aplikasi Android pemutar multi-stem (`android/`):
   - Antarmuka Jetpack Compose Material 3 dengan kontrol volume per stem, mute, tempo (BPM), transpose (-6 s.d. +6 semitone), A-B loop bebas klik, dan pemilih paket via Storage Access Framework (SAF).
   - Engine audio native C++17 (`splislices-audio`) menggunakan Oboe 1.9.3 dan SoundTouch.
@@ -41,6 +49,17 @@ Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bah
 - Penetapan `BTC Large Vocabulary` dengan Softmax Probabilistic Voting 50% dan notasi flat enharmonik (**b**) sebagai mesin ekstraksi akord produksi (ADR 0003).
 
 ### Diperbaiki
+- Ikon Play/Pause memakai ukuran dan pusat yang sama pada Player dan editor. Setelah output audio terputus, Play membuka stream baru dengan stem yang sudah dimuat.
+- Koreksi audit UI R8: ukuran ikon Library, area sentuh menu lagu, animasi pilihan bahasa dan halaman, ikon mute, slider, grid bersama, transisi lirik, serta spesifikasi kanal stem.
+- Pipeline 1.2.1 membaca tag judul dan artis dari audio asli. File Info paket offline menampilkan durasi dan spesifikasi stem.
+- Penyesuaian Library, Add Song, File Info, kontrol Player, ikon mixer, dan transisi. Chord Editor mengikuti grup Player, kedua editor mengikuti posisi setelah seek, dan metronom lebih terdengar dengan penggaris tempo yang bisa digeser.
+- Impor paket dan pembuatan ulang cache menampilkan progres dekode. Player memeriksa ruang penyimpanan dan melaporkan jika decoder berhenti menghasilkan audio.
+- Versi lagu dengan BPM sumber berbeda memakai kecepatan relatif yang tersimpan. BPM absolut lama hanya dipulihkan pada versi awal lagu.
+- Akses ke engine audio diserialkan saat Player dibuka atau ditutup. Copy log memuat ID versi, jumlah beat, fase grid, status metronom, dan riwayat crash sebelum penghentian biasa.
+- Grid start menyediakan opsi Auto uji coba berdasarkan perubahan chord dan menyimpan pilihan manual per lagu.
+- Player memeriksa cache PCM sebelum dipakai dan mencegah callback audio membaca buffer bersamaan dengan pengosongan buffer saat seek.
+- Klik metronom dicampur dengan ruang level yang cukup agar penjumlahan dengan audio keras tidak terpotong.
+- Kontras kotak Chord Timeline ditingkatkan dan garis abu abu di awal grup dibuat lebih tebal.
 - Perbaikan audio kresek dan buffer underrun (XRuns 746) melalui pengalihan seluruh pemrosesan mixing dan SoundTouch ke thread produsen independen dengan SPSC ring buffer (REV-005, ADR 0005).
 - Perbaikan lag dan force close pada kontrol cepat via penggabungan (coalescing) parameter tempo/transpose dan penghapusan race condition pada SoundTouch (REV-006).
 - Perbaikan nada drop ~1,47 semitone dan tempo lambat 8,8% melalui penyelarasan sample rate dekode Opus (48 kHz) dengan sample rate stream Oboe (48 kHz) (REV-007, ADR 0005).

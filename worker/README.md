@@ -1,7 +1,7 @@
 # Splislices Worker
 
 Modul worker komputasi remote yang berjalan di lingkungan Kaggle GPU (Tesla T4) untuk memproses antrean lagu secara otomatis dan tanpa biaya (Rp0).
-Worker 1.1.1 memakai pipeline 1.1.1 dan mencoba menyelaraskan ulang kata di dalam batas baris lirik jika hasil awal gagal validasi. Versi worker terlihat di header notebook dan log startup.
+Worker 1.2.1 memakai pipeline 1.2.1. Pipeline membaca tag judul dan artis dari audio sumber dan memakai batas baris lirik yang ditentukan Whisper. Versi worker terlihat di header notebook dan log startup.
 
 ## Siklus Hidup & Mekanisme Kerja
 

@@ -18,7 +18,7 @@ from pipeline.constants import (
     PIPELINE_VERSION,
     SCHEMA_VERSION,
 )
-from pipeline.decode import decode_to_wav
+from pipeline.decode import decode_to_wav, read_audio_tags
 from pipeline.encode import encode_stems_to_opus
 from pipeline.lyrics import transcribe_lyrics
 from pipeline.package import create_stempack
@@ -65,8 +65,9 @@ def process(
 
     # Generate metadata
     song_id = options.get("song_id") or str(uuid.uuid4())
-    title = options.get("title") or audio_path.stem.replace("_", " ").title()
-    artist = options.get("artist") or "Unknown Artist"
+    tags = read_audio_tags(audio_path)
+    title = (options.get("title") or "").strip() or tags.get("title") or audio_path.stem.replace("_", " ")
+    artist = (options.get("artist") or "").strip() or tags.get("artist") or "Unknown Artist"
     model_id = options.get("model", "default")
     language = options.get("language", "auto")
     base_bitrate = int(options.get("bitrate_kbps", DEFAULT_OPUS_BITRATE_KBPS))
