@@ -1,78 +1,86 @@
-# Catatan Perubahan (Changelog) — Splislices
+# Changelog
 
-Semua perubahan penting pada proyek Splislices akan dicatat dalam berkas ini.
-Format berkas mengacu pada panduan penulisan catatan perubahan standar dalam Bahasa Indonesia.
+Notable changes to Splislices are recorded here under Added, Changed, Fixed, Removed, and Security as applicable. App, worker, pipeline, and package-schema versions are tracked separately.
 
-## [Belum dirilis]
+## [Unreleased]
 
-- Chord Timeline di Player menampilkan grup empat beat, slot aktif putih, dan simbol istirahat untuk bagian tanpa chord. Strip bergeser saat berganti grup, dan chord yang masih berlangsung ditampilkan lagi di slot pertama grup berikutnya.
+These entries cover development work through the current Gate 5.1 preview, including the R3 background-import changes. The Android build remains `0.1.0` (`versionCode` 100); worker `1.3.0` uses pipeline `1.2.1` and produces schema `1.1.0` packages. This section does not announce a release or close a validation gate. Outstanding issues and validation work are listed in [README.md](README.md#current-limitations).
 
-### Ditambah
-- Reset per kotak di editor chord untuk menghapus edit manual.
-- Ikon dan splash SpliSliceS, seek melalui panel lirik, penambahan baris lirik dalam celah, dan editor waktu mulai/selesai dengan Reset.
-- Menu per stem dengan Export nonaktif. Volume awal lagu baru dan metronom 80%.
-- Pengaturan Grid start di Song options untuk menggeser awal grup per lagu dengan tetap memakai timestamp beat yang sama.
-- Editor chord dan lirik dengan edit per versi, serta File Info untuk rename, memilih atau menghapus versi, menyalin path, dan berbagi audio asli jika tersedia.
-- Player offline dengan jalur chord, tiga baris lirik, mixer, Song options, metronome sintetis, dan Loop A-B. Pengaturan mixer, tempo, transpose, capo, dan loop disimpan per lagu.
-- Library Android dengan pencarian, pengurutan tersimpan, Add song, status worker demo, dan impor atomik paket 1.0.0 serta 1.1.0.
-- Paket lagu skema 1.1.0 menyimpan timestamp kata opsional dari Whisper Large-v3-Turbo. Whisper menentukan batas baris dan waktu kata dalam proses yang sama. Validator menerima paket 1.0.0 dan 1.1.0.
-- Aplikasi Android pemutar multi-stem (`android/`):
-  - Antarmuka Jetpack Compose Material 3 dengan kontrol volume per stem, mute, tempo (BPM), transpose (-6 s.d. +6 semitone), A-B loop bebas klik, dan pemilih paket via Storage Access Framework (SAF).
-  - Engine audio native C++17 (`splislices-audio`) menggunakan Oboe 1.9.3 dan SoundTouch.
-  - Arsitektur lock-free Single-Producer Single-Consumer (SPSC) Ring Buffer (`AudioRingBuffer.h`) yang memisahkan thread callback audio Oboe dari thread komputasi DSP.
-  - Pemisahan modul DSP mandiri (`DspCore.h`, `DspCore.cpp`) yang mengelola mixing multi-stem, gain, soft-limiter, micro-crossfade A-B loop (256 sampel), dan SoundTouch.
-  - Penyelarasan sample rate dinamis 48.000 Hz antara decoder Opus platform (`MediaCodec`) dan stream output Oboe.
-  - Pelacak crash global (`UncaughtExceptionHandler`) yang mencatat stacktrace ke berkas lokal privat `crash_dump.txt`.
-  - Pembacaan riwayat penghentian proses via `ActivityManager.getHistoricalProcessExitReasons` (API 31+).
-  - Metrik diagnostik komprehensif pada tombol "Copy Log": RAM Java Heap, Native Heap, Total PSS (`Debug.getMemoryInfo`), VmRSS (`/proc/self/status`), sample rate decoded vs stream vs meta.json, durasi dimainkan vs asli, XRuns total dan sejak play, XRuns/detik, latency output Oboe, waktu rata-rata/maksimum callback, dan drift antar-stem.
-  - Rangkaian pengujian unit Android di laptop: `AudioMathTest.kt` dan `DspCoreSimulationTest.kt`.
-- Paket Python mandiri `pipeline/` tanpa dependensi Kaggle/Supabase:
-  - `pipeline.decode`: Dekode multi-format audio/video (MP3, M4A, WAV, FLAC, OGG) via FFmpeg.
-  - `pipeline.separate`: Registry terpadu 3 model pemisah stem (`bs_roformer_sw` default, `htdemucs_6s`, `htdemucs_ft`), kalkulasi residu $other_{sisa}$, dan normalisasi *Single Joint Common Gain* anti-clipping.
-  - `pipeline.analyze`: Ekstraksi BPM, beats, dan tangga nada (key) via Librosa; ekstraksi akord presisi tinggi via BTC Large Vocabulary (Softmax Probabilistic Voting 50% overlap, notasi flat **b**, masukan guitar-boosted).
-  - `pipeline.lyrics`: Transkripsi vokal tersinkronisasi per baris via Whisper Large-v3-Turbo FP16 dengan proteksi anti-halusinasi.
-  - `pipeline.encode`: Pengkodean stem ke Opus VBR dengan proteksi penurunan bitrate adaptif jika estimasi paket > 45 MB.
-  - `pipeline.package`: Pengemasan berkas ke `<song_id>.stempack.zip` (`meta.json`, `chords.json`, `lyrics.json`, `stems/*.opus`).
-  - `pipeline.validator`: Validasi kepatuhan paket terhadap kontrak `schema_version: "1.0.0"`.
-- Pembekuan kontrak paket lagu `schema_version: "1.0.0"` dan 15 enum kualitas akord resmi BTC (ADR 0004).
-- Skrip generator data sintetis `testdata/synthetic/generate_synthetic_stempack.py`.
-- Rangkaian pengujian unit kontrak paket lagu `tests/test_package_contract.py` (5 pengujian lulus).
-- Rangkaian pengujian unit baru `tests/test_joint_gain.py` (kalkulasi Single Joint Common Gain, mitigasi clipping, preservasi rasio stem), `tests/test_adaptive_bitrate.py` (simulasi penurunan bitrate adaptif pada lagu 8-10 menit), dan `tests/test_worker_logic.py` (antrean FIFO Compare-and-Set, requeue job basi > 30 menit, dan toleransi kegagalan via Supabase tiruan). Total 18 tes unit lulus penuh.
-- Konfigurasi pengujian `tests/conftest.py` untuk penemuan modul paket mandiri secara otomatis.
-- Worker produksi Kaggle `worker/worker_loop.py` dan notebook `worker/splislices_worker.ipynb` (detak 30s, cek job 10s, idle timeout 30m, pemulihan job basi >30m, klaim atomik FIFO, penanganan file korup).
-- Alat CLI pengunggah mandiri `tools/upload_job.py` dan skrip verifikasi otomatis `tools/run_tahap2_verification.py`.
-- Verifikasi end-to-end Tahap 2 sukses penuh (5 dari 5 job lulus: 3 lagu uji model default, 1 model 4-stem htdemucs_ft, 1 toleransi berkas korup, dan 100% pembersihan penyimpanan Supabase).
+### Added
 
-### Diubah
-- Penetapan `BS-RoFormer-SW` (safetensors hasil audit VL-013) sebagai model pemisahan stem default, dengan `htdemucs_6s` dan `htdemucs_ft` tetap didukung.
-- Penetapan `openai/whisper-large-v3-turbo` FP16 di GPU sebagai mesin lirik produksi (ADR 0002).
-- Penetapan `BTC Large Vocabulary` dengan Softmax Probabilistic Voting 50% dan notasi flat enharmonik (**b**) sebagai mesin ekstraksi akord produksi (ADR 0003).
+#### Android library and player
 
-### Diperbaiki
-- Ikon Play/Pause memakai ukuran dan pusat yang sama pada Player dan editor. Setelah output audio terputus, Play membuka stream baru dengan stem yang sudah dimuat.
-- Koreksi audit UI R8: ukuran ikon Library, area sentuh menu lagu, animasi pilihan bahasa dan halaman, ikon mute, slider, grid bersama, transisi lirik, serta spesifikasi kanal stem.
-- Pipeline 1.2.1 membaca tag judul dan artis dari audio asli. File Info paket offline menampilkan durasi dan spesifikasi stem.
-- Penyesuaian Library, Add Song, File Info, kontrol Player, ikon mixer, dan transisi. Chord Editor mengikuti grup Player, kedua editor mengikuti posisi setelah seek, dan metronom lebih terdengar dengan penggaris tempo yang bisa digeser.
-- Impor paket dan pembuatan ulang cache menampilkan progres dekode. Player memeriksa ruang penyimpanan dan melaporkan jika decoder berhenti menghasilkan audio.
-- Versi lagu dengan BPM sumber berbeda memakai kecepatan relatif yang tersimpan. BPM absolut lama hanya dipulihkan pada versi awal lagu.
-- Akses ke engine audio diserialkan saat Player dibuka atau ditutup. Copy log memuat ID versi, jumlah beat, fase grid, status metronom, dan riwayat crash sebelum penghentian biasa.
-- Grid start menyediakan opsi Auto uji coba berdasarkan perubahan chord dan menyimpan pilihan manual per lagu.
-- Player memeriksa cache PCM sebelum dipakai dan mencegah callback audio membaca buffer bersamaan dengan pengosongan buffer saat seek.
-- Klik metronom dicampur dengan ruang level yang cukup agar penjumlahan dengan audio keras tidak terpotong.
-- Kontras kotak Chord Timeline ditingkatkan dan garis abu abu di awal grup dibuat lebih tebal.
-- Perbaikan audio kresek dan buffer underrun (XRuns 746) melalui pengalihan seluruh pemrosesan mixing dan SoundTouch ke thread produsen independen dengan SPSC ring buffer (REV-005, ADR 0005).
-- Perbaikan lag dan force close pada kontrol cepat via penggabungan (coalescing) parameter tempo/transpose dan penghapusan race condition pada SoundTouch (REV-006).
-- Perbaikan nada drop ~1,47 semitone dan tempo lambat 8,8% melalui penyelarasan sample rate dekode Opus (48 kHz) dengan sample rate stream Oboe (48 kHz) (REV-007, ADR 0005).
-- Perbaikan buffer underrun saat penekanan kontrol beruntun/stres UI melalui prioritas audio real-time thread produsen (`nice -16`), peningkatan buffer hardware Oboe ke 4x burst (~8 ms), pre-filling ring buffer saat start dan seek, pembatasan laju (rate-limiting) parameter SoundTouch, dan prefetching memori mmap (`MADV_WILLNEED`) (REV-008, ADR 0006).
-- Penghapusan efek reverse audio saat seek mundur melalui isolasi drag UI dari eksekusi seek (seek hanya dikirim saat jari diangkat), micro fade-out (~8 ms) saat drag mulai, micro fade-in (~8 ms) setelah seek, dan pembersihan ring buffer serta SoundTouch seketika (REV-009, ADR 0006).
-- Penanganan jeda priming WSOLA SoundTouch pada operasi seek melalui keheningan terencana (*intentional silence*) hingga buffer terisi ambang aman, mengeliminasi pencatatan underrun/XRun palsu pada seek (REV-009, ADR 0006).
-- Pengaturan target pengisian ring buffer produsen ke 3584 frame (~74,6 ms) untuk memastikan latensi respons akustik slider volume tetap di bawah 100 ms (~89,2 ms total) (PLY-1, PLY-3).
-- Penambahan persistensi metrik dekode saat impor (`decode_stats.json`) dan pelaporan ukuran cache paket aktif serta total cache PCM pada bar diagnostik UI dan salinan log clipboard (ADR 0006).
-- Pembaruan komponen usang Compose `Divider` menjadi `HorizontalDivider`.
+- Offline library with title/artist search, persisted sorting, and atomic import of schema `1.0.0` and `1.1.0` song packages.
+- Native C++17 multi-stem engine using Oboe and SoundTouch, with a separate DSP producer thread, SPSC ring buffer, gain control, soft limiting, and A–B loop crossfading.
+- Playback controls for individual stem volume/mute, 50–150% tempo, −6 to +6 semitone transpose, seeking, and ten-second skips.
+- Synthetic metronome with volume, subdivision, beat-timestamp scheduling, and tempo controls; song-level persistence for mixer, tempo, transpose, capo, and loops.
+- Four-slot chord grids with active-beat highlighting, rest symbols, animated group transitions, and repeated labels when a chord continues into a new group.
+- Per-song Grid start selection, including an experimental Auto phase estimate that leaves beat and metronome timestamps unchanged.
+- Simple/Detail chord display, sharp/flat notation, display-only capo adjustment, and chord/lyric editors with edits stored per version.
+- Per-cell chord Reset, manual `add9` and slash-chord entry, lyric-line insertion into valid gaps, editable start/end times, and time Reset.
+- Three-line synchronized lyric display and lyric-panel seeking; editor scrolling remains separate from audio seeking.
+- File Info with title/artist renaming, version selection/deletion, package-path copying, source/stem metadata, and original-audio sharing when a local source exists.
+- Splislices branding, launch artwork, stem menus with Export disabled, and 80% initial stem/metronome volume for new songs.
+- Private crash reports, process-exit history, persisted decode statistics, and Copy log diagnostics for memory, audio buffers, XRuns, timing, and cache size.
 
-### Tahap 0 (Inisialisasi)
-- Inisialisasi kerangka repositori dan struktur direktori proyek (`android/`, `pipeline/`, `worker/`, `supabase/`, `testdata/synthetic/`).
-- Konfigurasi `.gitignore` umum dan `.gitattributes` normalisasi line ending LF.
-- Konfigurasi pengecualian berkas kerja lokal di `.git/info/exclude`.
-- Dokumentasi awal `README.md` dan `.env.example`.
-- Dokumen pelacakan internal lokal di `docs/` (`PRD.md`, `STATUS.md`, `verification-log.md`, `backlog.md`).
+#### Backend and queue
+
+- Persistent Room pending-job storage with a version 3 → 4 migration, device identity in DataStore, and backend configuration through `local.properties`/BuildConfig.
+- Real processing queue with upload/download progress, worker status, and Cancel, Retry, and Remove actions. Demo queue data remains debug-only.
+- Private source copies for retries and Android validation of supported audio formats, the 45 MiB upload limit, and the 15-minute duration limit.
+- WorkManager-owned queue synchronization, foreground synchronization support, periodic recovery, and retention of completed downloads until import is acknowledged.
+- Supabase Edge Function for worker startup, private result links, delivery acknowledgement, result removal, and cancellation cleanup.
+- Cooperative worker cancellation after separation, chord analysis, lyric transcription, and encoding, with guarded result publication to handle cancellation races.
+- Worker startup leases, a minimum retry interval, a two-attempt limit per startup cycle, and short error codes for authentication, quota, API, and network failures.
+- Worker cleanup of orphaned storage objects and old terminal job records.
+
+#### Pipeline and development tools
+
+- Standalone `pipeline/` modules for decoding, separation, analysis, lyrics, encoding, packaging, and validation, without a Supabase or Kaggle dependency in the processing interface.
+- Three-model separation registry: default `bs_roformer_sw`, `htdemucs_6s`, and four-stem `htdemucs_ft`.
+- Residual `other` stem calculation and Single Joint Common Gain normalization to preserve relative stem levels before encoding.
+- FFmpeg audio/video decoding, Opus VBR encoding, and estimated-size bitrate selection using 160/128/96/64 kbps tiers.
+- BPM, beat, and key analysis with Librosa, plus guitar-boosted BTC Large Vocabulary chord inference with 50% overlap and probabilistic voting.
+- Whisper Large-v3-Turbo vocal transcription with repetition/silence filtering and optional word timestamps in schema `1.1.0`; schema `1.0.0` remains supported.
+- Song packages containing `meta.json`, `chords.json`, `lyrics.json`, and Opus stems, with a frozen chord vocabulary of 14 qualities plus `none`.
+- Production Kaggle worker with atomic FIFO claims, ten-second polling, 30-second heartbeats, stale-job recovery, error isolation, and shutdown after 30 idle minutes.
+- Production notebook generation that embeds pipeline/worker sources and generates the matching Edge notebook asset.
+- Administrative job uploader, synthetic package generator, review utilities, and tests for package contracts, word timestamps, gain, bitrate selection, worker logic, Android state/math, Room migration, and Edge startup behavior.
+- Repository setup assets, environment templates, LF line-ending configuration, and exclusions for local data, credentials, and build outputs.
+
+### Changed
+
+- Selected BS-RoFormer-SW as the default separation model, with HTDemucs alternatives retained.
+- Selected Whisper Large-v3-Turbo for production lyrics and BTC Large Vocabulary through ChordMini for production chords.
+- Let Whisper's word-timestamp transcription determine lyric-line boundaries while retaining optional word timing and legacy-package compatibility.
+- Pipeline `1.2.1` reads embedded title and artist tags when explicit metadata is absent.
+- Worker `1.3.0` uses pipeline `1.2.1` and adds cooperative cancellation and backend cleanup behavior.
+- Moved transfer and import ownership from the Library screen lifecycle to WorkManager so queue work can continue independently of the screen.
+- Reorganized the root README and translated it and this changelog into English, with setup instructions, component versions, verification commands, and current limitations.
+
+### Fixed
+
+- Retained completed downloads across interrupted preparation so an import can restart from the local ZIP instead of downloading it again.
+- Allowed File Info to open and close while another song is being prepared by separating metadata reads from package-write locking.
+- Made failed local imports report more specific causes; Retry reuses the same remote result for an import failure.
+- Displayed **Preparing audio** and decode progress after transfer completion instead of leaving the row labeled **Downloading**.
+- Aligned Play/Pause icon size and positioning, and reopened the audio stream after output disconnection using the already loaded stems.
+- Refined Library/Add song/File Info layouts, touch targets, language-selection transitions, mixer icons/sliders, shared editor grids, and lyric transitions.
+- Preserved relative playback speed when switching between versions with different source BPM, while restricting legacy absolute-BPM restoration to the original version.
+- Added decode progress, PCM cache validation, free-space checks, and decoder-stall reporting during import/cache preparation.
+- Serialized native-engine access during player teardown/loading and coordinated seek-buffer flushing with the audio callback.
+- Moved mixing and SoundTouch work off the output callback, coalesced/rate-limited rapid control updates, and improved producer priority, buffer prefill, and memory prefetching.
+- Matched Opus decoding and output to 48 kHz to correct the earlier pitch and playback-speed mismatch.
+- Issued seek commands when dragging ends, cleared queued audio/SoundTouch state, and applied short fades and intentional rebuffering during seek.
+- Kept intentional seek rebuffering separate from underrun reporting, and expanded diagnostics with version ID, beat/grid details, metronome state, and crash history.
+- Added metronome mixing headroom and improved chord-grid contrast and group boundaries.
+- Persisted import decode timing and reported active/total PCM-cache sizes; updated deprecated Compose divider usage.
+
+### Security
+
+- Restricted job access and input-upload paths by device UUID using Row Level Security and private Storage buckets.
+- Disabled direct anonymous reads of private Storage objects after cache behavior showed that header-based ownership alone was insufficient for downloads.
+- Required Edge ownership checks before generating 60-second signed result URLs; result deletion requires delivery acknowledgement.
+- Kept Supabase service-role credentials and the Kaggle startup token on the server, with only the publishable client key configured in Android.
+- Added archive-entry allowlisting, duplicate-entry checks, extracted-size limits, CRC checks, and temporary-directory cleanup to Android package import.
+- Added model-checkpoint scanning and conversion to Safetensors in worker model preparation.
