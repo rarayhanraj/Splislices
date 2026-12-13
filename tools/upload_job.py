@@ -25,12 +25,12 @@ from pipeline.validator import validate_stempack
 load_dotenv()
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_ANON_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 
 
 def get_supabase_client() -> Client:
     if not SUPABASE_URL or not SUPABASE_KEY:
-        raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in environment or .env")
+        raise ValueError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment or .env")
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
@@ -56,7 +56,13 @@ def upload_and_process(
     download_dir = Path(download_dir).resolve()
     download_dir.mkdir(parents=True, exist_ok=True)
 
-    remote_input_path = f"{job_id}/{file_path.name}"
+    ext = file_path.suffix.lower().lstrip(".")
+    mime = {"mp3":"audio/mpeg", "m4a":"audio/mp4", "wav":"audio/wav", "flac":"audio/flac",
+            "aiff":"audio/aiff", "aif":"audio/aiff", "ogg":"audio/ogg", "oga":"audio/ogg", "opus":"audio/ogg"}.get(ext)
+    if not mime or file_path.stat().st_size > 45 * 1024 * 1024:
+        print("[ERROR] Unsupported audio format or file larger than 45 MB.")
+        return False
+    remote_input_path = f"{device_id}/{job_id}/source.{ext}"
     print(f"\n=======================================================")
     print(f"[JOB] Creating job {job_id}")
     print(f"[FILE] {file_path.name} ({file_path.stat().st_size / (1024*1024):.2f} MB)")
@@ -70,7 +76,7 @@ def upload_and_process(
     res = client.storage.from_("inputs").upload(
         path=remote_input_path,
         file=file_bytes,
-        file_options={"content-type": "application/octet-stream"},
+        file_options={"content-type": mime},
     )
     print(f"[UPLOAD] Upload complete.")
 

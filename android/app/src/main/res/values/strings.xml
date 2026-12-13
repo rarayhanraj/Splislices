@@ -38,8 +38,12 @@
     <string name="uploading">Uploading (%1$d%%)</string>
     <string name="processing">Processing…</string>
     <string name="downloading">Downloading (%1$d%%)</string>
-    <string name="failed">Extraction failed • %1$s</string>
+    <string name="failed">Failed • %1$s</string>
+    <string name="queue_sync_channel">Song processing</string>
+    <string name="queue_sync_title">Processing songs</string>
+    <string name="queue_sync_message">Splislices is syncing your songs.</string>
     <string name="importing">Importing…</string>
+    <string name="preparing_audio">Preparing audio…</string>
     <string name="preparing_audio_percent">Preparing audio (%1$d%%)</string>
     <string name="corrupt_source">Corrupt source</string>
     <string name="newest">Recently added (newest first)</string>

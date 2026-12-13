@@ -1,0 +1,4 @@
+project_id = "splislices"
+
+[functions.start-worker]
+verify_jwt = false

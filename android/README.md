@@ -8,6 +8,20 @@ Ketuk lagu untuk membuka Player. Tombol bawah membuka metronome, mengatur Loop A
 
 Di File Info, ketuk judul atau artis untuk rename. Gunakan **Import version** untuk memasang paket lain sebagai versi lagu yang sama. Ketuk versi untuk mengaktifkannya. Edit chord dan lirik mengikuti versi aktif. Audio asli hanya bisa dibagikan jika sudah tersimpan secara lokal.
 
+Untuk memproses audio baru, pilih MP3, M4A, WAV, FLAC, AIFF, atau OGG (termasuk Opus), pilih
+model dan bahasa, lalu tekan **Proceed**. Maksimum 45 MiB dan 15 menit. Salinan asli disimpan lokal
+untuk Retry. Worker → Check now memeriksa server dan meminta penyalaan jika ada job queued.
+WorkManager AndroidX 2.10.0 mengelola seluruh antrean tanpa bergantung pada layar Library. Saat
+pekerjaan berjalan, layanan sinkronisasi mengecek hasil tiap lima menit di latar belakang dan
+Library meminta cek lebih sering saat terlihat. Unduhan lengkap disimpan sampai impor selesai.
+Jika proses Android berhenti saat dekode, penyiapan dimulai lagi dari paket yang sudah tersimpan.
+Jika HP benar-benar mati, hanya job yang sudah terkirim bisa dilanjutkan di Kaggle. Android akan
+menjadwalkan pekerjaan lokal setelah HP hidup, perangkat dibuka kuncinya, dan jaringan tersedia.
+Paksa berhenti dan pembatasan vendor dapat menunda pekerjaan hingga aplikasi dibuka lagi.
+
+Backend memakai `HttpURLConnection` bawaan Android, JSON platform, dan retry terbatas. Detail
+notifikasi dan pemutaran di latar belakang masuk gerbang 5.2.
+
 ## Arsitektur
 
 - **Bahasa & UI**: Kotlin, Jetpack Compose, Material Design 3.
@@ -26,6 +40,10 @@ Di File Info, ketuk judul atau artis untuk rename. Gunakan **Import version** un
 - JDK: 17 LTS
 
 ## Cara Membangun APK
+Isi `SUPABASE_URL` dan `SUPABASE_ANON_KEY` di `local.properties` sesuai
+`local.properties.example`. Gunakan kunci **publishable** Supabase (berperan sebagai anon).
+Gradle memerlukan kedua nilai dan tidak mencetaknya. Service role dan token Kaggle tidak dipasang di APK.
+
 Jalankan perintah berikut di direktori `android/`:
 ```bash
 # Unit test Kotlin / DSP

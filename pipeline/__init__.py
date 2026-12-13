@@ -41,6 +41,7 @@ def process(
     audio_path: Union[str, Path],
     options: Optional[dict] = None,
     progress_callback: Optional[Callable[[str, int], None]] = None,
+    checkpoint: Optional[Callable[[str], None]] = None,
 ) -> Path:
     """
     Main pipeline entry point:
@@ -90,6 +91,8 @@ def process(
             except Exception as e:
                 logger.warning(f"Progress callback error: {e}")
 
+    # Unlike best-effort progress, a checkpoint may abort processing.
+    check = checkpoint or (lambda _stage: None)
     try:
         # Step 1: Decode to WAV
         report("decoding", 10)
@@ -109,6 +112,8 @@ def process(
             apply_joint_gain=True,
         )
 
+        check("separation")
+
         # Step 3: Analyze BPM, Beats, Key, and Chords
         report("chords", 65)
         analysis_dir = work_dir / "analysis"
@@ -119,6 +124,8 @@ def process(
             device=device,
         )
 
+        check("chords")
+
         # Step 4: Transcribe Lyrics
         report("lyrics", 80)
         vocal_wav = stems_wav_paths.get("vocals", decoded_wav)
@@ -127,6 +134,8 @@ def process(
             language=language,
             device=device,
         )
+
+        check("lyrics")
 
         # Step 5: Encode Stems to Opus (with adaptive bitrate protection)
         report("encoding", 92)
@@ -137,6 +146,8 @@ def process(
             duration_sec=audio_info.duration_sec,
             requested_bitrate_kbps=base_bitrate,
         )
+
+        check("encoding")
 
         # Step 6: Assemble Package and Validate
         report("packaging", 98)

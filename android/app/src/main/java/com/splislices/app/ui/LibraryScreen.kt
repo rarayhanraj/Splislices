@@ -1,8 +1,6 @@
 package com.splislices.app.ui
 
-import android.media.MediaMetadataRetriever
-import android.net.Uri
-import android.provider.OpenableColumns
+import com.splislices.app.sync.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -57,6 +55,8 @@ import com.splislices.app.library.LibraryViewModel
 import com.splislices.app.library.SongSort
 import com.splislices.app.package_loader.StemPackage
 import java.util.Locale
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -80,7 +80,9 @@ private sealed interface QueueState {
     data class Uploading(val percent: Int) : QueueState
     data object Processing : QueueState
     data class Downloading(val percent: Int) : QueueState
-    data class Failed(@StringRes val reason: Int) : QueueState
+    data class Preparing(val percent: Int?) : QueueState
+    data class Failed(val reason: String) : QueueState
+    data object PendingAction : QueueState
     data object Importing : QueueState
 }
 
@@ -93,14 +95,13 @@ private val demoRows = listOf(
     QueueRow("demo-1", "Basket Case", "Green Day", QueueState.Uploading(42), R.drawable.demo_1),
     QueueRow("demo-2", "Everlong", "Foo Fighters", QueueState.Processing, R.drawable.demo_2),
     QueueRow("demo-3", "Californication", "RHCP", QueueState.Downloading(88), R.drawable.demo_3),
-    QueueRow("demo-4", "Hysteria", "Muse", QueueState.Failed(R.string.corrupt_source), R.drawable.demo_4)
+    QueueRow("demo-4", "Hysteria", "Muse", QueueState.Failed("Audio processing failed"), R.drawable.demo_4)
 )
 private val demoReady = listOf(
     QueueRow("ready-1", "She Looks So Perfect", "5 Seconds of Summer • 5 Seconds of Summer", QueueState.Queued, R.drawable.demo_5),
     QueueRow("ready-2", "Let Down (Remastered)", "Radiohead • OK Computer", QueueState.Queued, R.drawable.demo_6),
     QueueRow("ready-3", "Tarot, Tarot", ".Feast • Membangun & Menghancurkan", QueueState.Queued, R.drawable.demo_7)
 )
-private data class AudioFile(val name: String, val format: String, val millis: Long?, val bytes: Long?)
 
 private sealed interface Sheet {
     data object Add : Sheet
@@ -122,22 +123,49 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
-    var worker by remember { mutableStateOf(Worker.OFFLINE) }
-    var lastChecked by remember { mutableStateOf(false) }
+    var demoWorker by remember { mutableStateOf(Worker.READY) }
+    val remoteWorker by library.sync.worker.collectAsState()
+    val jobs by library.pendingJobs.collectAsState(initial = emptyList())
+    val progress by library.sync.progress.collectAsState()
+    val device by library.sync.device.collectAsState()
+    val lifecycle = (context as androidx.lifecycle.LifecycleOwner).lifecycle
+    var reading by remember { mutableStateOf(false) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestSyncNotifications() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        val preferences = context.getSharedPreferences("sync_notification", android.content.Context.MODE_PRIVATE)
+        if (preferences.getBoolean("asked", false)) return
+        preferences.edit().putBoolean("asked", true).apply()
+        if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     var demo by remember { mutableStateOf(emptyList<QueueRow>()) }
     var demoEnabled by remember { mutableStateOf(false) }
+    val worker = if (demoEnabled) demoWorker else Worker.entries[remoteWorker.light().ordinal]
+    val realQueue = jobs.filter { it.status != "imported" }.map { item ->
+        QueueRow(item.id, item.title, "", when (item.status) {
+            "queued" -> QueueState.Queued
+            "uploading", "retrying" -> QueueState.Uploading(progress[item.id] ?: 0)
+            "processing" -> QueueState.Processing
+            "downloading" -> QueueState.Downloading(progress[item.id] ?: 0)
+            "preparing" -> QueueState.Preparing(progress[item.id])
+            "failed" -> QueueState.Failed(item.error ?: "Audio processing failed")
+            else -> QueueState.PendingAction
+        })
+    }
     var pending by remember { mutableStateOf<QueueRow?>(null) }
     val importProgress = remember { kotlinx.coroutines.flow.MutableStateFlow<Int?>(null) }
     val importingPercent by importProgress.collectAsState()
     val loadingPercent by player.loadProgress.collectAsState()
-    var file by remember { mutableStateOf<AudioFile?>(null) }
+    var file by remember { mutableStateOf<SourceAudio?>(null) }
     var playerSong by remember { mutableStateOf<PlayerSong?>(null) }
     var opening by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
     var editor by remember { mutableStateOf<EditorKind?>(null) }
     var demoInfo by remember { mutableStateOf<QueueRow?>(null) }
 
-    fun notify(@StringRes message: Int) { scope.launch { snack.showSnackbar(context.getString(message)) } }
     fun action(@StringRes message: Int = R.string.package_error, operation: suspend () -> Unit) {
         scope.launch {
             try { operation() }
@@ -159,30 +187,55 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     }
     fun closeInfo() {
         val id = info
+        info = null
         if (id != null && playerSong?.songId == id) action {
             val latest = library.open(id)
             val current = playerSong
             if (current != null && current.versionId != latest.row.id) openPlayer(id)
             else if (current != null) current.packageInfo = latest.pkg
-            info = null
-        } else info = null
+        }
     }
-    fun cancel(row: QueueRow) { demo = demo.filterNot { it.id == row.id }; sheet = null }
+    fun cancel(row: QueueRow) {
+        val job = jobs.find { it.id == row.id }
+        if (job == null) demo = demo.filterNot { it.id == row.id }
+        else action { library.sync.cancel(job) }
+        sheet = null
+    }
+    fun clearSource() { file?.local?.parentFile?.deleteRecursively(); file = null }
+    fun closeAdd() { sheet = null; if (!reading) clearSource() }
 
-    LaunchedEffect(library) { action { library.refresh() } }
+    LaunchedEffect(library) {
+        library.refresh()
+        library.sync.id()
+        library.sync.check(tryStart = false, transfer = false)
+        if (library.pendingJobs.first().any { it.status != "failed" }) library.sync.schedule()
+    }
+    LaunchedEffect(lifecycle, jobs.any { it.status != "failed" }) {
+        if (jobs.any { it.status != "failed" }) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                library.sync.enqueue()
+                kotlinx.coroutines.delay(10_000)
+            }
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && pending == null) action {
-            val metadata = withContext(Dispatchers.IO) { readAudioFile(context, uri) }
-            if (metadata.name.endsWith(".stempack.zip", ignoreCase = true) ||
+            reading = true
+            try {
+                clearSource()
+                val (name, size) = withContext(Dispatchers.IO) { inspectName(context, uri) }
+            if (name.endsWith(".stempack.zip", ignoreCase = true) ||
                 context.contentResolver.getType(uri) in listOf("application/zip", "application/x-zip-compressed")) {
                 sheet = null
-                pending = QueueRow("import", metadata.name, "", QueueState.Importing)
+                pending = QueueRow("import", name, "", QueueState.Importing)
                 try { library.importPackage(uri, onProgress = { importProgress.value = it }) }
                 finally { pending = null; importProgress.value = null }
             } else {
-                file = metadata
-                sheet = Sheet.Add
+                val prepared = withContext(Dispatchers.IO) { prepareAudio(context, uri, name, size) }
+                if (sheet == Sheet.Add) file = prepared
+                else prepared.local?.parentFile?.deleteRecursively()
             }
+            } finally { reading = false }
         }
     }
     fun choose() { picker.launch(arrayOf("audio/*", "application/zip", "application/octet-stream", "*/*")) }
@@ -238,7 +291,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                 val visible = sort.apply(songs.filter {
                     it.title.contains(query.trim(), true) || it.artist.contains(query.trim(), true)
                 })
-                val queue = (listOfNotNull(pending) + demo).filter {
+                val queue = (listOfNotNull(pending) + realQueue + demo).filter {
                     it.title.contains(query.trim(), true) || it.artist.contains(query.trim(), true)
                 }
                 val previewTracks = if (demoEnabled) demoReady.filter {
@@ -257,7 +310,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                                             {
                                                 demoEnabled = !demoEnabled
                                                 demo = if (demoEnabled) demoRows else emptyList()
-                                                worker = if (demoEnabled) Worker.READY else Worker.OFFLINE
+                                                demoWorker = Worker.READY
                                             }
                                         } else null
                                     ).padding(vertical = 14.dp)
@@ -298,7 +351,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                     bottomBar = { LibraryNav() },
                     floatingActionButton = {
                         FloatingActionButton(
-                            onClick = { file = null; sheet = Sheet.Add }, shape = CircleShape,
+                            onClick = { clearSource(); sheet = Sheet.Add }, shape = CircleShape,
                             containerColor = Color.White, contentColor = canvas
                         ) { Glyph(R.drawable.fig_add, stringResource(R.string.add_song)) }
                     }
@@ -311,7 +364,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Glyph(R.drawable.fig_tracks)
-                                    Text(stringResource(R.string.track_count, songs.size + demo.size + (if (demoEnabled) demoReady.size else 0) + (if (pending != null) 1 else 0)), style = MaterialTheme.typography.bodySmall)
+                                    Text(stringResource(R.string.track_count, songs.size + realQueue.size + demo.size + (if (demoEnabled) demoReady.size else 0) + (if (pending != null) 1 else 0)), style = MaterialTheme.typography.bodySmall)
                                 }
                                 TextButton(onClick = { sheet = Sheet.Sort }) {
                                     Text(stringResource(sortLabel(sort)), style = MaterialTheme.typography.bodySmall)
@@ -372,14 +425,27 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
 
             val activeSheet = sheet
             if (activeSheet != null) ModalBottomSheet(
-                onDismissRequest = { sheet = null }, containerColor = panel,
+                onDismissRequest = { if (activeSheet == Sheet.Add) closeAdd() else sheet = null }, containerColor = panel,
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ) {
                 val actions = activeSheet is Sheet.TrackActions || activeSheet is Sheet.QueueActions
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(horizontal = if (actions) 0.dp else 16.dp).padding(bottom = 24.dp)) {
                     when (activeSheet) {
-                        Sheet.Add -> AddSong(file, ::choose, { sheet = null }, { sheet = null; notify(R.string.processing_unavailable) })
+                        Sheet.Add -> if (reading) {
+                            SheetTitle(stringResource(R.string.add_song), ::closeAdd)
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        } else AddSong(file, ::choose, ::closeAdd) { model, language ->
+                            val selected = file
+                            if (selected?.local != null) {
+                                file = null
+                                sheet = null
+                                action {
+                                    library.sync.add(selected, model, language)
+                                    requestSyncNotifications()
+                                }
+                            }
+                        }
                         Sheet.Sort -> {
                             SheetTitle(stringResource(R.string.sort_tracks)) { sheet = null }
                             SongSort.entries.forEach { option ->
@@ -394,16 +460,31 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 WorkerLight(worker); Text(stringResource(worker.label))
                             }
-                            Text(stringResource(if (lastChecked) R.string.seen_now else R.string.seen_unknown), color = muted)
-                            Text(stringResource(R.string.waiting_count, demo.count { it.state == QueueState.Queued }), color = secondary)
+                            val seen = remoteWorker.heartbeat?.let { stamp ->
+                                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
+                                    .withZone(java.time.ZoneId.systemDefault()).format(stamp)
+                            }
+                            Text(seen?.let { "Last seen: $it" } ?: stringResource(R.string.seen_unknown), color = muted)
+                            val waiting = if (demoEnabled) demo.count { it.state == QueueState.Queued }
+                                else jobs.count { it.status == "queued" }
+                            Text(stringResource(R.string.waiting_count, waiting), color = secondary)
+                            val reason = when {
+                                remoteWorker.unreachable -> "Server asleep or unreachable"
+                                remoteWorker.reason != null -> workerError(remoteWorker.reason)
+                                worker == Worker.ATTENTION -> "Worker did not respond after two attempts."
+                                else -> null
+                            }
+                            reason?.let { Text(it, color = error) }
                             OutlinedButton(onClick = {
-                                lastChecked = true
-                                if (BuildConfig.DEBUG && demo.isNotEmpty()) worker = Worker.entries[(worker.ordinal + 1) % Worker.entries.size]
+                                if (demoEnabled) demoWorker = Worker.entries[(demoWorker.ordinal + 1) % Worker.entries.size]
+                                else action { library.sync.check(transfer = false); library.sync.schedule() }
                             }) { Text(stringResource(R.string.check_now)) }
-                            Worker.entries.forEach { state ->
-                                Row(Modifier.heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    WorkerLight(state); Text(stringResource(state.label), color = secondary)
-                                }
+                            if (BuildConfig.DEBUG && device.isNotBlank()) Text("Device ID: $device", color = muted)
+                            if (!demoEnabled && worker in listOf(Worker.OFFLINE, Worker.ATTENTION)) {
+                                TextButton(onClick = {
+                                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://www.kaggle.com/code/rayhanrajhendra/splislices-worker")))
+                                }) { Text("Open worker on Kaggle") }
                             }
                         }
                         is Sheet.TrackActions -> {
@@ -415,10 +496,19 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                             Box(Modifier.padding(horizontal = 16.dp)) { SheetTitle(activeSheet.row.title) { sheet = null } }
                             if (activeSheet.row.state is QueueState.Failed) {
                                 TrackAction(stringResource(R.string.retry)) {
-                                    demo = demo.map { if (it.id == activeSheet.row.id) it.copy(state = QueueState.Queued) else it }
+                                    val job = jobs.find { it.id == activeSheet.row.id }
+                                    if (job != null) action { library.sync.retry(job) }
+                                    else demo = demo.map { if (it.id == activeSheet.row.id) it.copy(state = QueueState.Queued) else it }
                                     sheet = null
                                 }
-                            } else {
+                                TrackAction(stringResource(R.string.remove)) {
+                                    val job = jobs.find { it.id == activeSheet.row.id }
+                                    if (job != null) action { library.sync.remove(job) }
+                                    else demo = demo.filterNot { it.id == activeSheet.row.id }
+                                    sheet = null
+                                }
+                            } else if (activeSheet.row.state in listOf(QueueState.Queued, QueueState.Processing) ||
+                                activeSheet.row.state is QueueState.Uploading) {
                                 TrackAction(stringResource(R.string.cancel)) { cancel(activeSheet.row) }
                             }
                             TrackAction(stringResource(R.string.file_info)) { demoInfo = activeSheet.row; sheet = null }
@@ -510,10 +600,16 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                     CircularProgressIndicator(progress = { state.percent / 100f }, modifier = Modifier.size(35.dp), color = secondary, strokeWidth = 3.dp)
                     Glyph(R.drawable.fig_download)
                 }
+                is QueueState.Preparing -> {
+                    val percent = state.percent
+                    if (percent == null) CircularProgressIndicator(Modifier.size(26.dp), color = secondary, strokeWidth = 2.dp)
+                    else CircularProgressIndicator(progress = { percent / 100f }, modifier = Modifier.size(26.dp), color = secondary, strokeWidth = 2.dp)
+                }
                 QueueState.Processing -> {
                     CircularProgressIndicator(Modifier.size(35.dp), color = secondary, strokeWidth = 3.dp)
                     Glyph(R.drawable.fig_wave)
                 }
+                QueueState.PendingAction -> CircularProgressIndicator(Modifier.size(20.dp), color = secondary, strokeWidth = 2.dp)
                 QueueState.Importing -> CircularProgressIndicator(Modifier.size(26.dp), color = secondary, strokeWidth = 2.dp)
                 QueueState.Queued -> IconButton(onClick = { onCancel?.invoke() }) { Glyph(R.drawable.fig_cancel, stringResource(R.string.cancel)) }
                 is QueueState.Failed -> Glyph(R.drawable.fig_failed)
@@ -530,11 +626,14 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
 }
 
 @Composable private fun queueLabel(state: QueueState): String = when (state) {
+    QueueState.PendingAction -> "Updating…"
     QueueState.Queued -> stringResource(R.string.queued)
     is QueueState.Uploading -> stringResource(R.string.uploading, state.percent)
     QueueState.Processing -> stringResource(R.string.processing)
     is QueueState.Downloading -> stringResource(R.string.downloading, state.percent)
-    is QueueState.Failed -> stringResource(R.string.failed, stringResource(state.reason))
+    is QueueState.Preparing -> state.percent?.let { stringResource(R.string.preparing_audio_percent, it) }
+        ?: stringResource(R.string.preparing_audio)
+    is QueueState.Failed -> stringResource(R.string.failed, state.reason)
     QueueState.Importing -> stringResource(R.string.importing)
 }
 
@@ -554,7 +653,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
     }
 }
 
-@Composable private fun AddSong(file: AudioFile?, choose: () -> Unit, close: () -> Unit, proceed: () -> Unit) {
+@Composable private fun AddSong(file: SourceAudio?, choose: () -> Unit, close: () -> Unit, proceed: (String, String) -> Unit) {
     SheetTitle(stringResource(R.string.add_song), close)
     AnimatedContent(file, label = "add song step") { selectedFile ->
         Column {
@@ -581,6 +680,7 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                     }
                     TextButton(onClick = choose) { Text(stringResource(R.string.change_file)) }
                 }
+                selectedFile.error?.let { Text(it, Modifier.padding(top = 8.dp), color = error) }
                 Section(stringResource(R.string.separation_model))
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val menuWidth = maxWidth
@@ -618,7 +718,11 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
                         }
                     }
                 }
-                Button(proceed, Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 24.dp).height(48.dp), shape = card) {
+                Button(onClick = {
+                    proceed(listOf("bs_roformer_sw", "htdemucs_6s", "htdemucs_ft")[model],
+                        listOf("auto", "en", "id")[language])
+                }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 24.dp).height(48.dp),
+                    enabled = selectedFile.local != null && selectedFile.error == null, shape = card) {
                     Text(stringResource(R.string.proceed), fontSize = 18.sp)
                 }
             }
@@ -642,21 +746,6 @@ internal fun LibraryApp(library: LibraryViewModel, player: AudioPlayerManager) {
             ListItem(headlineContent = { Text(stringResource(label)) }, supportingContent = { Text(value) })
         }
     }
-}
-
-private fun readAudioFile(context: android.content.Context, uri: Uri): AudioFile {
-    val (name, bytes) = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-        if (it.moveToFirst()) (it.getString(0) ?: uri.lastPathSegment.orEmpty()) to (if (it.isNull(1)) null else it.getLong(1)) else null
-    } ?: (uri.lastPathSegment.orEmpty() to null)
-    val format = name.substringAfterLast('.', "").uppercase(Locale.ROOT)
-    val isPackage = name.endsWith(".stempack.zip", true) || context.contentResolver.getType(uri) in listOf("application/zip", "application/x-zip-compressed")
-    val millis = if (isPackage) null else runCatching {
-        MediaMetadataRetriever().use { retriever ->
-            retriever.setDataSource(context, uri)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        }
-    }.getOrNull()
-    return AudioFile(name, format, millis, bytes)
 }
 
 private fun duration(millis: Long) = "%d:%02d".format(Locale.ROOT, millis / 60_000, (millis / 1000) % 60)

@@ -229,3 +229,73 @@ def test_job_failure_updates_error_and_does_not_crash_worker():
     next_res = jobs.select("*").eq("status", "queued").order("created_at", desc=False).limit(1).execute()
     assert len(next_res.data) == 1
     assert next_res.data[0]["id"] == "job-good"
+
+class MockStorage:
+    def __init__(self):
+        self.files = {"inputs": {"device/job/source.wav": b"audio"}, "outputs": {}}
+        self.on_upload = lambda: None
+
+    def from_(self, name):
+        storage = self
+
+        class Bucket:
+            def download(self, path):
+                return storage.files[name][path]
+
+            def upload(self, path, file, file_options):
+                storage.files[name][path] = file
+                storage.on_upload()
+
+            def remove(self, paths):
+                for path in paths:
+                    storage.files[name].pop(path, None)
+        return Bucket()
+
+
+@pytest.mark.parametrize("cut", ["separation", "chords", "lyrics", "encoding", "upload", None])
+def test_worker_cancellation_at_boundaries(monkeypatch, cut):
+    import pipeline
+    from worker import worker_loop
+    from types import SimpleNamespace
+
+    job = {"id": "job", "device_id": "device", "input_path": "device/job/source.wav",
+           "original_filename": "sample.wav", "status": "processing"}
+    client = MockSupabaseClient()
+    client.storage = MockStorage()
+    jobs = client.table("jobs")
+    jobs.insert(job)
+    worker = worker_loop.SplislicesWorker.__new__(worker_loop.SplislicesWorker)
+    worker.client = client
+    monkeypatch.setattr(worker, "send_heartbeat", lambda **_: None)
+
+    visited = []
+    def stage(name, result):
+        def run(**_):
+            visited.append(name)
+            if name == cut:
+                jobs.update({"status": "cancelled"}).eq("id", "job").execute()
+            return result
+        return run
+
+    monkeypatch.setattr(pipeline, "read_audio_tags", lambda _: {})
+    monkeypatch.setattr(pipeline, "decode_to_wav", lambda _, wav: (wav, SimpleNamespace(duration_sec=10)))
+    monkeypatch.setattr(pipeline, "separate_stems", stage("separation", ({}, {})))
+    monkeypatch.setattr(pipeline, "analyze_audio", stage("chords", {}))
+    monkeypatch.setattr(pipeline, "transcribe_lyrics", stage("lyrics", []))
+    monkeypatch.setattr(pipeline, "encode_stems_to_opus", stage("encoding", ([], 64)))
+
+    def pack(output_zip_path, **_):
+        visited.append("packaging")
+        output_zip_path.write_bytes(b"result")
+        return output_zip_path
+
+    monkeypatch.setattr(pipeline, "create_stempack", pack)
+    if cut == "upload":
+        client.storage.on_upload = lambda: jobs.update({"status": "cancelled"}).eq("id", "job").execute()
+
+    worker.process_job(job)
+    assert not client.storage.files["inputs"]
+    assert bool(client.storage.files["outputs"]) is (cut is None)
+    assert jobs.rows[0]["status"] == ("done" if cut is None else "cancelled")
+    if cut in visited:
+        assert visited[-1] == cut

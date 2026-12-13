@@ -65,7 +65,9 @@ internal fun SongFileInfo(id: String, library: LibraryViewModel, player: AudioPl
     var versions by remember(id) { mutableStateOf<List<InstalledVersion>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var copiedAt by remember { mutableLongStateOf(0L) }
-    var busy by remember { mutableStateOf(false) }
+    var updating by remember(id) { mutableStateOf(false) }
+    var loading by remember(id) { mutableStateOf(true) }
+    val busy = loading || updating
     var renaming by remember { mutableStateOf(false) }
     var title by remember { mutableStateOf("") }
     var artist by remember { mutableStateOf("") }
@@ -99,7 +101,7 @@ internal fun SongFileInfo(id: String, library: LibraryViewModel, player: AudioPl
     }
     fun update(operation: suspend () -> Unit) {
         if (busy) return
-        busy = true
+        updating = true
         scope.launch {
             try {
                 operation()
@@ -108,20 +110,26 @@ internal fun SongFileInfo(id: String, library: LibraryViewModel, player: AudioPl
                 if (failure is kotlinx.coroutines.CancellationException) throw failure
                 error = failure.localizedMessage ?: "Could not update this song"
             } finally {
-                busy = false
+                updating = false
             }
         }
     }
 
-    LaunchedEffect(id) { update {} }
-    BackHandler { if (!busy) onClose() }
+    LaunchedEffect(id) {
+        try {
+            versions = library.versions(id)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { error = "Could not load file info" }
+        finally { loading = false }
+    }
+    BackHandler { if (!updating) onClose() }
     val importVersion = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) update { library.importPackage(uri, asVersionOf = id) }
     }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(top = 8.dp)) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            PlayerIconButton(R.drawable.player_close, "Close File Info") { if (!busy) onClose() }
+            PlayerIconButton(R.drawable.player_close, "Close File Info") { if (!updating) onClose() }
             Text(stringResource(R.string.player_ui_file_info), fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())

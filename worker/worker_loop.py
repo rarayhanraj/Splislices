@@ -9,11 +9,10 @@ import datetime
 import json
 import logging
 import os
-import shutil
 import signal
-import sys
 import tempfile
 import time
+from threading import Event, Thread
 from pathlib import Path
 from typing import Optional
 
@@ -37,7 +36,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("splislices.worker")
-WORKER_VERSION = "1.2.1"
+WORKER_VERSION = "1.3.0"
 
 # Worker Timing Constants (PRD Section 8)
 HEARTBEAT_INTERVAL_SEC = 30.0
@@ -89,6 +88,10 @@ def get_credentials() -> dict:
     raise ValueError("No Supabase credentials found! Checked dataset, Secrets, and environment.")
 
 
+class JobCancelled(Exception):
+    pass
+
+
 class SplislicesWorker:
     def __init__(self):
         creds = get_credentials()
@@ -115,6 +118,8 @@ class SplislicesWorker:
         if state is not None:
             update_data["state"] = state
             update_data["state_changed_at"] = now_iso
+            if state in ("online", "busy"):
+                update_data.update(start_attempts=0, last_start_error=None, worker_version=WORKER_VERSION)
 
         update_data["current_job"] = self.current_job_id
 
@@ -146,7 +151,7 @@ class SplislicesWorker:
                     "started_at": None,
                     "stage": "requeued",
                     "progress": 0,
-                }).eq("id", jid).execute()
+                }).eq("id", jid).eq("status", "processing").execute()
         except Exception as e:
             logger.warning(f"Error checking stale jobs: {e}")
 
@@ -184,7 +189,7 @@ class SplislicesWorker:
             )
 
             if claim_res.data:
-                logger.info(f"Successfully claimed job {job_id} ({candidate.get('original_filename')}) via atomic CAS.")
+                logger.info("Claimed job %s", job_id)
                 return candidate
             else:
                 logger.info(f"Job {job_id} was claimed by another worker concurrently.")
@@ -194,122 +199,132 @@ class SplislicesWorker:
             logger.warning(f"Error querying/claiming next job: {e}")
             return None
 
-    def process_job(self, job: dict):
-        """Execute end-to-end processing for a single claimed job."""
-        job_id = job["id"]
-        filename = job.get("original_filename", "audio.wav")
-        remote_input = job.get("input_path")
-        model = job.get("model", "default")
-        language = job.get("language", "auto")
+    def clean_objects(self, bucket: str, paths: list[str]):
+        if not paths:
+            return
+        try:
+            self.client.storage.from_(bucket).remove(paths)
+        except Exception as err:
+            logger.warning("Storage cleanup failed (%s): %s", bucket, type(err).__name__)
 
+    def clean_cancelled_inputs(self):
+        try:
+            rows = self.client.rpc("worker_cleanup_candidates", {}).execute().data or []
+            for bucket in ("inputs", "outputs"):
+                self.clean_objects(bucket, [x["path"] for x in rows if x["bucket"] == bucket])
+        except Exception as err:
+            logger.warning("Storage inventory failed: %s", type(err).__name__)
+
+    def cleanup(self):
+        self.clean_cancelled_inputs()
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30)).isoformat()
+        try:
+            self.client.table("jobs").delete().in_("status", ["done", "failed", "cancelled"]).lt(
+                "finished_at", cutoff
+            ).execute()
+        except Exception as err:
+            logger.warning("Terminal job cleanup failed: %s", type(err).__name__)
+
+    def process_job(self, job: dict):
+        """Abort at safe checkpoints and never overwrite a concurrent cancellation."""
+        job_id = job["id"]
+        remote_input = job["input_path"]
+        remote_output = f'{job["device_id"]}/{job_id}/result.stempack.zip'
+        reported_name = job.get("original_filename") or "audio.wav"
+        filename = Path(reported_name.replace(chr(92), "/")).name
+        if filename in ("", ".", ".."):
+            filename = "audio" + Path(remote_input).suffix
         self.current_job_id = job_id
         self.send_heartbeat(state="busy")
-        start_t = time.time()
 
-        with tempfile.TemporaryDirectory(prefix=f"worker_job_{job_id[:8]}_") as tmpdir:
-            work_path = Path(tmpdir)
-            local_input = work_path / filename
+        def patch(values):
+            return self.client.table("jobs").update(values).eq("id", job_id).eq("status", "processing").execute().data
 
-            try:
-                # 1. Download input audio
-                logger.info(f"Downloading input audio from 'inputs/{remote_input}'...")
-                self.client.table("jobs").update({"stage": "downloading", "progress": 10}).eq("id", job_id).execute()
+        def check(_stage):
+            rows = self.client.table("jobs").select("status").eq("id", job_id).limit(1).execute().data
+            if not rows or rows[0]["status"] != "processing":
+                raise JobCancelled()
+
+        def heartbeat():
+            while not ended.wait(HEARTBEAT_INTERVAL_SEC):
                 self.send_heartbeat()
 
-                input_bytes = self.client.storage.from_("inputs").download(remote_input)
-                with open(local_input, "wb") as f:
-                    f.write(input_bytes)
+        ended = Event()
+        pulse = Thread(target=heartbeat, daemon=True)
+        pulse.start()
+        uploaded = False
+        finished = False
+        try:
+            check("download")
+            with tempfile.TemporaryDirectory(prefix=f"worker_job_{job_id[:8]}_") as tmpdir:
+                work_path = Path(tmpdir)
+                local_input = work_path / filename
+                patch({"stage": "downloading", "progress": 10})
+                local_input.write_bytes(self.client.storage.from_("inputs").download(remote_input))
+                check("decode")
 
-                logger.info(f"Downloaded {filename} ({len(input_bytes) / (1024*1024):.2f} MB).")
+                def progress(stage, pct):
+                    patch({"stage": stage, "progress": min(94, pct)})
 
-                # 2. Progress callback adapter
-                def progress_cb(stage: str, pct: int):
-                    try:
-                        self.client.table("jobs").update({"stage": stage, "progress": pct}).eq("id", job_id).execute()
-                        self.send_heartbeat()
-                    except Exception as err:
-                        logger.warning(f"Failed to update progress to Supabase: {err}")
-
-                # 3. Run Standalone Pipeline
-                options = {
-                    "song_id": job_id,
-                    "model": model,
-                    "language": language,
-                    "output_dir": work_path,
-                    "device": "cuda",
-                }
-                logger.info(f"Invoking pipeline.process with model='{model}', language='{language}'...")
-                stempack_path = pipeline_process(
-                    audio_path=local_input,
-                    options=options,
-                    progress_callback=progress_cb,
+                stempack = pipeline_process(
+                    local_input,
+                    {"song_id": job_id, "model": job.get("model", "default"),
+                     "language": job.get("language", "auto"), "output_dir": work_path, "device": "cuda"},
+                    progress_callback=progress,
+                    checkpoint=check,
                 )
-
-                # 4. Upload output package to 'outputs' bucket
-                logger.info(f"Uploading stempack {stempack_path.name} to 'outputs' bucket...")
-                self.client.table("jobs").update({"stage": "uploading", "progress": 95}).eq("id", job_id).execute()
-                self.send_heartbeat()
-
-                with open(stempack_path, "rb") as f:
-                    pkg_bytes = f.read()
-
-                remote_output_name = f"{job_id}.stempack.zip"
+                check("publish")
+                patch({"stage": "uploading", "progress": 95})
+                uploaded = True
                 self.client.storage.from_("outputs").upload(
-                    path=remote_output_name,
-                    file=pkg_bytes,
+                    path=remote_output, file=stempack.read_bytes(),
                     file_options={"content-type": "application/zip"},
                 )
-
-                # 5. Clean up remote input file (PRD Section 6)
+                finished = bool(patch({
+                    "status": "done", "output_path": remote_output, "stage": "done", "progress": 100,
+                    "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "error": None,
+                }))
+                if not finished:
+                    raise JobCancelled()
+                logger.info("Job %s completed", job_id)
+        except JobCancelled:
+            logger.info("Job %s cancelled at a checkpoint", job_id)
+        except Exception as err:
+            logger.error("Job %s processing failed (%s)", job_id, type(err).__name__)
+            try:
+                patch({
+                    "status": "failed", "stage": "failed", "error": "Audio processing failed",
+                    "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                })
+            except Exception as mark_err:
+                logger.warning("Failed recording job error: %s", type(mark_err).__name__)
+        finally:
+            if uploaded and not finished:
+                # A lost PATCH response could hide an already published result; preserve it.
                 try:
-                    logger.info(f"Cleaning up remote input 'inputs/{remote_input}'...")
-                    self.client.storage.from_("inputs").remove([remote_input])
-                except Exception as clean_err:
-                    logger.warning(f"Failed to delete remote input file: {clean_err}")
-
-                # 6. Mark job done
-                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                elapsed = time.time() - start_t
-                logger.info(f"Job {job_id} completed successfully in {elapsed:.1f}s.")
-                self.client.table("jobs").update({
-                    "status": "done",
-                    "output_path": remote_output_name,
-                    "stage": "done",
-                    "progress": 100,
-                    "finished_at": now_iso,
-                    "error": None,
-                }).eq("id", job_id).execute()
-
-            except Exception as e:
-                elapsed = time.time() - start_t
-                error_msg = f"Worker pipeline error after {elapsed:.1f}s: {e}"
-                logger.error(error_msg, exc_info=True)
-
-                # Clean up remote input if present
-                if remote_input:
-                    try:
-                        self.client.storage.from_("inputs").remove([remote_input])
-                    except Exception:
-                        pass
-
-                # Mark job failed, but worker continues!
-                now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                self.client.table("jobs").update({
-                    "status": "failed",
-                    "stage": "failed",
-                    "error": error_msg[:500],
-                    "finished_at": now_iso,
-                }).eq("id", job_id).execute()
-
-            finally:
-                self.current_job_id = None
-                self.idle_start_time = time.time()
-                self.send_heartbeat(state="online")
+                    rows = self.client.table("jobs").select("status").eq("id", job_id).limit(1).execute().data
+                    if not rows or rows[0]["status"] in ("cancelled", "failed"):
+                        self.clean_objects("outputs", [remote_output])
+                except Exception:
+                    pass
+            try:
+                rows = self.client.table("jobs").select("status").eq("id", job_id).limit(1).execute().data
+                if not rows or rows[0]["status"] in ("done", "failed", "cancelled"):
+                    self.clean_objects("inputs", [remote_input])
+            except Exception:
+                pass
+            ended.set()
+            pulse.join()
+            self.current_job_id = None
+            self.idle_start_time = time.time()
+            self.send_heartbeat(state="online")
 
     def run(self):
         """Main worker execution loop."""
         logger.info("Initializing Splislices Worker %s...", WORKER_VERSION)
         self.send_heartbeat(state="online")
+        self.cleanup()
+        next_cleanup = time.monotonic() + 60
         logger.info(f"Worker is ONLINE. Listening for jobs (poll={POLL_INTERVAL_SEC}s, idle_timeout={IDLE_TIMEOUT_SEC/60:.0f}m)...")
 
         try:
@@ -317,6 +332,10 @@ class SplislicesWorker:
                 # 1. Heartbeat check
                 if time.time() - self.last_heartbeat_time >= HEARTBEAT_INTERVAL_SEC:
                     self.send_heartbeat()
+
+                if time.monotonic() >= next_cleanup:
+                    self.clean_cancelled_inputs()
+                    next_cleanup = time.monotonic() + 60
 
                 # 2. Stale job recovery
                 self.requeue_stale_jobs()

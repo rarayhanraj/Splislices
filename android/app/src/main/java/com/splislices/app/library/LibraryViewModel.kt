@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.*
 import androidx.room.migration.Migration
+import com.splislices.app.sync.*
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.splislices.app.package_loader.StemPackage
 import com.splislices.app.package_loader.StemPackageLoader
@@ -88,11 +89,30 @@ interface SongDao {
     suspend fun containsVersion(id: String): Boolean
 }
 
-@Database(entities = [Song::class, SongSettingsRow::class, SongVersion::class], version = 3, exportSchema = false)
+@Database(entities = [Song::class, SongSettingsRow::class, SongVersion::class, PendingJob::class], version = 4, exportSchema = false)
 abstract class LibraryDatabase : RoomDatabase() {
     abstract fun songs(): SongDao
+    internal abstract fun pending(): PendingDao
 
     companion object {
+        @Volatile private var instance: LibraryDatabase? = null
+
+        internal fun get(context: android.content.Context): LibraryDatabase = instance ?: synchronized(this) {
+            instance ?: Room.databaseBuilder(context.applicationContext, LibraryDatabase::class.java, "library.db")
+                .addMigrations(PLAYER_SETTINGS_MIGRATION, SONG_VERSIONS_MIGRATION, PENDING_JOBS_MIGRATION)
+                .build().also { instance = it }
+        }
+
+        val PENDING_JOBS_MIGRATION = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE pending_jobs (
+                    id TEXT NOT NULL PRIMARY KEY, remoteId TEXT NOT NULL, kind TEXT NOT NULL, songId TEXT,
+                    model TEXT NOT NULL, language TEXT NOT NULL, originalPath TEXT NOT NULL, fileName TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, status TEXT NOT NULL, error TEXT, createdAt INTEGER NOT NULL,
+                    updatedAt INTEGER NOT NULL)""")
+            }
+        }
+
         val PLAYER_SETTINGS_MIGRATION = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -131,10 +151,11 @@ private val flatKey = booleanPreferencesKey("flat_chords")
 private val detailKey = booleanPreferencesKey("detailed_chords")
 
 internal class LibraryViewModel(application: Application) : AndroidViewModel(application) {
-    private val database = Room.databaseBuilder(application, LibraryDatabase::class.java, "library.db")
-        .addMigrations(LibraryDatabase.PLAYER_SETTINGS_MIGRATION, LibraryDatabase.SONG_VERSIONS_MIGRATION).build()
+    private val database = LibraryDatabase.get(application)
+    val sync = JobSync.get(application)
+    val pendingJobs = database.pending().observe()
     private val dao = database.songs()
-    private val writes = Mutex()
+    private val writes = packageWrites
     val songs = dao.observe().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val sort = application.libraryPreferences.data.map { preferences ->
         SongSort.entries.firstOrNull { it.name == preferences[sortKey] } ?: SongSort.NEWEST
@@ -203,40 +224,21 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         writes.withLock {
             val context = getApplication<Application>()
             if (asVersionOf != null) require(dao.contains(asVersionOf)) { "Song no longer exists" }
-            val pkg = requireNotNull(context.contentResolver.openInputStream(uri)).use {
-                StemPackageLoader.unpackZip(context, it, asVersionOf?.let { UUID.randomUUID().toString() },
-                    checkCancelled = { job?.ensureActive() }, onProgress = onProgress)
-            }
-            try {
-                database.withTransaction {
-                    val id = asVersionOf ?: pkg.songId
-                    if (asVersionOf == null) {
-                        require(!dao.contains(id)) { "This package is already in your library" }
-                        dao.add(pkg.asSong(System.currentTimeMillis()))
-                        val defaults = PlayerSettings(defaultStemVolume = .8f)
-                        dao.saveSettings(SongSettingsRow(id, defaults.encode()))
-                    }
-                    dao.addVersion(SongVersion(pkg.rootDir.name, id, asVersionOf == null))
-                }
-            } catch (failure: Exception) {
-                pkg.rootDir.deleteRecursively()
-                throw failure
+            requireNotNull(context.contentResolver.openInputStream(uri)).use {
+                installPackage(context, database, it, asVersionOf,
+                    asVersionOf?.let { UUID.randomUUID().toString() }, { job?.ensureActive() }, onProgress)
             }
         }
     }
 
     suspend fun open(id: String): InstalledVersion = withContext(Dispatchers.IO) {
-        writes.withLock {
-            val song = requireNotNull(dao.song(id))
-            readVersion(song, dao.versions(id).first { it.active })
-        }
+        val song = requireNotNull(dao.song(id))
+        readVersion(song, dao.versions(id).first { it.active })
     }
 
     suspend fun versions(id: String): List<InstalledVersion> = withContext(Dispatchers.IO) {
-        writes.withLock {
-            val song = requireNotNull(dao.song(id))
-            dao.versions(id).map { readVersion(song, it) }
-        }
+        val song = requireNotNull(dao.song(id))
+        dao.versions(id).map { readVersion(song, it) }
     }
 
     suspend fun rename(id: String, title: String, artist: String) = writes.withLock {
@@ -305,4 +307,36 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     private fun StemPackage.asSong(addedAt: Long) = Song(songId, title, artist, album, addedAt)
+}
+
+
+internal val packageWrites = Mutex()
+
+internal suspend fun installPackage(
+    context: android.content.Context, database: LibraryDatabase, input: java.io.InputStream,
+    asVersionOf: String? = null, folderId: String? = null,
+    checkCancelled: () -> Unit = {}, onProgress: (Int) -> Unit = {}, expectedSongId: String? = null,
+) : String {
+    val dao = database.songs()
+    // Recover the folder if Android stopped after publishing it and before Room committed.
+    val published = expectedSongId?.let { File(context.filesDir, "packages/${folderId ?: it}") }
+    val pkg = if (published?.isDirectory == true && !dao.containsVersion(published.name))
+        StemPackageLoader.parsePackage(published)
+    else StemPackageLoader.unpackZip(context, input, folderId, checkCancelled = checkCancelled, onProgress = onProgress)
+    try {
+        require(expectedSongId == null || pkg.songId == expectedSongId) { "Package does not match this job" }
+        database.withTransaction {
+            val id = asVersionOf ?: pkg.songId
+            if (asVersionOf == null) {
+                require(!dao.contains(id)) { "This package is already in your library" }
+                dao.add(Song(id, pkg.title, pkg.artist, pkg.album, System.currentTimeMillis()))
+                dao.saveSettings(SongSettingsRow(id, PlayerSettings(defaultStemVolume = .8f).encode()))
+            }
+            dao.addVersion(SongVersion(pkg.rootDir.name, id, asVersionOf == null))
+        }
+    } catch (failure: Exception) {
+        pkg.rootDir.deleteRecursively()
+        throw failure
+    }
+    return pkg.songId
 }

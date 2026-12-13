@@ -1,7 +1,7 @@
 # Splislices Worker
 
 Modul worker komputasi remote yang berjalan di lingkungan Kaggle GPU (Tesla T4) untuk memproses antrean lagu secara otomatis dan tanpa biaya (Rp0).
-Worker 1.2.1 memakai pipeline 1.2.1. Pipeline membaca tag judul dan artis dari audio sumber dan memakai batas baris lirik yang ditentukan Whisper. Versi worker terlihat di header notebook dan log startup.
+Worker 1.3.0 memakai pipeline 1.2.1. Pipeline membaca tag judul dan artis dari audio sumber dan memakai batas baris lirik yang ditentukan Whisper. Versi worker terlihat di header notebook dan log startup.
 
 ## Siklus Hidup & Mekanisme Kerja
 
@@ -43,3 +43,24 @@ Worker 1.2.1 memakai pipeline 1.2.1. Pipeline membaca tag judul dan artis dari a
 - `worker/kernel-metadata.json`: Metadata Kaggle CLI (slug: `rayhanrajhendra/splislices-worker`, GPU aktif, internet aktif, dataset `splislices-config`).
 - `worker/worker_loop.py`: Modul logika loop worker produksi.
 - `worker/build_production_worker_nb.py`: Skrip pembuat notebook produksi.
+
+
+## Gerbang 5.1
+
+Worker mengecek cancel setelah pemisahan, chord, lirik, dan encoding. Kondisi
+`status=processing` pada perubahan status menjaga cancel yang beradu dengan publikasi paket.
+Input dan keluaran dibersihkan melalui API Storage. Saat mulai, worker menghapus objek yatim yang
+lebih dari 24 jam dan metadata terminal lebih dari 30 hari. Saat tidak sibuk, worker menyapu input queued
+yang telah dibatalkan.
+
+Bangun ulang notebook dan aset deploy Edge dari tempat yang sama:
+
+```bash
+python worker/build_production_worker_nb.py
+kaggle kernels status rayhanrajhendra/splislices-worker
+kaggle kernels push -p worker --accelerator NvidiaTeslaT4 -t 3000
+```
+
+Kirim hanya ketika kernel tidak dalam antrean atau berjalan. Produksi memasang dataset konfigurasi
+privat; bobot model punya jalur unduh jika dataset model tidak tersedia. Token penyalaan berada di
+secret `KAGGLE_API_TOKEN` pada Edge Function, terpisah dari kredensial worker.

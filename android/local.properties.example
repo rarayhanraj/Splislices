@@ -1,0 +1,4 @@
+# Copy into local.properties; keep the sdk.dir for your Android SDK.
+sdk.dir=
+SUPABASE_URL=
+SUPABASE_ANON_KEY=

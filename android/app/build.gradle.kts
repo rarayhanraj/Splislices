@@ -1,8 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.kapt")
+}
+
+val localConfig = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use(::load)
+}
+fun backendConfig(name: String): String {
+    val value = localConfig.getProperty(name)?.trim().orEmpty()
+    require(value.isNotEmpty()) { "Set $name in android/local.properties (see local.properties.example)." }
+    require(value.none { it == '"' || it == '\\' || it.isWhitespace() }) { "Invalid $name in android/local.properties." }
+    return "\"$value\""
 }
 
 android {
@@ -16,6 +28,8 @@ android {
         targetSdk = 35
         versionCode = 100
         versionName = "0.1.0"
+        buildConfigField("String", "SUPABASE_URL", backendConfig("SUPABASE_URL"))
+        buildConfigField("String", "SUPABASE_ANON_KEY", backendConfig("SUPABASE_ANON_KEY"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -78,6 +92,7 @@ dependencies {
     implementation("androidx.room:room-ktx:2.7.2")
     kapt("androidx.room:room-compiler:2.7.2")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     // AndroidX & Lifecycle
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
@@ -103,6 +118,7 @@ dependencies {
 
     // Testing
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
